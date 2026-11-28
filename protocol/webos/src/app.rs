@@ -1,0 +1,1708 @@
+//! The TV app around Nightjar's own interface: the desktop app's launcher
+//! (`nightjar_desktop_ui::ui::Launcher`, its Home, PCs, game pages, Settings and dialogs) drawn
+//! with egui, fed with the TV's PCs and covers, and the commands it returns carried out here with
+//! the engine's host code and the TV's decoder. During a stream the window is transparent over the
+//! video plane and shows the desktop's statistics capsule, toasts and Control Center.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Key, Modifiers, PointerButton, Pos2, vec2};
+use nightjar_core::hosts::manager::HostSnapshot;
+use nightjar_core::session::Interrupt;
+use nightjar_desktop_config::config::{ClassicApps, Settings, Store};
+use nightjar_desktop_ui::hosts_model::{Apps, Art, Host as UiHost, Hosts as UiHosts, Reach};
+use nightjar_desktop_ui::input_source::InputSource;
+use nightjar_desktop_ui::pads_view::PadsView;
+use nightjar_desktop_ui::session_page::HostExit;
+use nightjar_desktop_ui::stream_menu::{self, Chosen, Leave};
+use nightjar_desktop_ui::ui::control_center as center;
+use nightjar_desktop_ui::glyphs::Icon;
+use nightjar_desktop_ui::menu_style;
+use nightjar_desktop_ui::stream_overlay_widgets::bitrate_slider;
+use nightjar_desktop_ui::ui::control_center_cards as cards;
+use nightjar_desktop_ui::ui::stream_hud;
+use nightjar_desktop_ui::ui::{Command, ConnectingView, Dialog, Launcher, Screen, View};
+use nightjar_policy::control_center::{Gates, Module, Surface};
+use nightjar_policy::stream_menu::Cell;
+use nightjar_policy::hosts::HostReachState;
+use nightjar_policy::http::{App as HostApp, ServerInfo};
+
+use crate::hosts::Hosts;
+use crate::input::{self, Nav, Pads};
+use crate::logf;
+use crate::sdl::{self, Event as SdlEvent, Sdl};
+use crate::settings::{StreamOptions, TV_DISPLAY};
+use crate::stream::{self, Running};
+
+/// What worker threads report to the main thread.
+pub enum Event {
+    HostsChanged,
+    Added { result: Result<String, String> },
+    Paired { uuid: String, result: Result<(), String> },
+    Apps { uuid: String, result: Result<(Vec<HostApp>, ServerInfo), String> },
+    Cover {
+        uuid: String,
+        app_id: i32,
+        version: String,
+        image: egui::ColorImage,
+        ambient: egui::ColorImage,
+    },
+    CoverMissing { uuid: String, app_id: i32 },
+    Quit { uuid: String, result: Result<(), String> },
+    Woke { result: Result<(), String> },
+    Stage(String),
+    StreamStarted(Box<Running>),
+    StreamFailed(String),
+    StreamEnded { message: String },
+    Rumble { controller: u16, low: u16, high: u16 },
+    ConnectionPoor(bool),
+    /// The PC's answer to a bitrate change: the rate it now streams at.
+    Bitrate(Result<u32, String>),
+}
+
+/// A start in progress: what the launcher's connecting scene shows, and how to stop it.
+struct Connecting {
+    view: ConnectingView,
+    interrupt: Interrupt,
+    launch: (u64, i32, bool),
+}
+
+/// The Control Center's page during a stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuPage {
+    Grid,
+    Confirm(HostExit),
+    /// The saved key shortcuts, to send one to the PC.
+    Shortcuts,
+    /// The commands the PC offers, and one asked about before it runs.
+    Commands,
+    ConfirmCommand(usize),
+    /// The Stream Doctor's card: why the stream stutters, and what to do.
+    Doctor,
+}
+
+struct Overlay {
+    open: bool,
+    center: center::State,
+    page: MenuPage,
+    /// Focus the page's first control on the next frame (just opened or changed).
+    focus_first: bool,
+    toast: Option<(String, Instant)>,
+    stats: Vec<(String, String)>,
+    sample: Option<(Instant, u64, u64)>,
+    poor: bool,
+    /// The bitrate the Picture card's slider shows, and a change on its way to the PC.
+    bitrate_kbps: u32,
+    bitrate_busy: bool,
+    /// A sent shortcut's keys, let go of shortly after (with their modifier mask).
+    shortcut_held: Option<(Vec<u16>, Instant)>,
+    /// What the stream measured once a second, for the Stream Doctor.
+    health: nightjar_policy::health::StreamHealth,
+    started: Instant,
+    /// The bitrate before the Doctor's step down, for its Undo.
+    doctor_undo_kbps: Option<u32>,
+    health_drops: u64,
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Self {
+            open: false,
+            center: center::State::default(),
+            page: MenuPage::Grid,
+            focus_first: true,
+            toast: None,
+            stats: Vec::new(),
+            sample: None,
+            poor: false,
+            bitrate_kbps: 0,
+            bitrate_busy: false,
+            shortcut_held: None,
+            health: nightjar_policy::health::StreamHealth::default(),
+            started: Instant::now(),
+            doctor_undo_kbps: None,
+            health_drops: 0,
+        }
+    }
+}
+
+pub struct App<'a> {
+    sdl: &'a Sdl,
+    egui: egui::Context,
+    hosts: Hosts,
+    store: Store,
+    launcher: Launcher,
+    model: UiHosts,
+    /// The interface's PC ids, by the PC's unique id.
+    ids: HashMap<String, u64>,
+    next_id: u64,
+    pads_view: PadsView,
+    multichannel: bool,
+    pads: Pads,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    /// Input for the next egui frame.
+    input: Vec<egui::Event>,
+    commands: Vec<Command>,
+    connecting: Option<Connecting>,
+    failed: Option<(u64, i32, bool)>,
+    running: Option<Running>,
+    /// The PC and game of the running stream, for Reconnect.
+    running_launch: Option<(u64, i32, bool)>,
+    overlay: Overlay,
+    window: (i32, i32),
+    /// Points per pixel of the last frame, to place the pointer.
+    points_per_pixel: f32,
+    input_source: InputSource,
+    events_logged: u32,
+    pub quit: bool,
+    dirty: bool,
+    last_overlay_draw: Instant,
+}
+
+impl<'a> App<'a> {
+    pub fn new(sdl: &'a Sdl, multichannel: bool, egui: egui::Context) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let hosts = Hosts::open(tx.clone())?;
+        let dir = crate::paths::data_dir();
+        // The TV app's own settings before the shared catalog: cleared, not carried over.
+        let _ = std::fs::remove_file(dir.join("webos_settings.json"));
+        let first_start = !dir.join("settings.json").exists();
+        let store = Store::at(dir).map_err(|e| format!("The settings folder could not open: {e}"))?;
+        let mut settings: Settings = store.settings();
+        if first_start {
+            settings.ui_zoom = crate::settings::tv_zoom_percent();
+            logf!("first start: interface size {} %", settings.ui_zoom);
+            let _ = store.save_settings(&settings);
+        }
+        let mut launcher = Launcher::new(settings, store.profiles(), store.shortcuts(), TV_DISPLAY);
+        // Settings leaves out what only the desktop app does with a stream.
+        launcher.tv = true;
+        // Every webOS TV that runs Nightjar shows HDR10: HDR's Auto turns it on, as on an HDR
+        // monitor.
+        launcher.hdr_display = true;
+        launcher.hdr_display_probe = Some(|| true);
+        egui.options_mut(|o| o.zoom_with_keyboard = false);
+        let waker: nightjar_desktop_config::hosts_types::Waker = Arc::new(|| {});
+        let mut app = Self {
+            sdl,
+            egui,
+            hosts,
+            store,
+            launcher,
+            model: UiHosts::without_discovery(Vec::new(), waker),
+            ids: HashMap::new(),
+            next_id: 0,
+            pads_view: PadsView::default(),
+            multichannel,
+            pads: Pads::default(),
+            tx,
+            rx,
+            input: Vec::new(),
+            commands: Vec::new(),
+            connecting: None,
+            failed: None,
+            running: None,
+            running_launch: None,
+            overlay: Overlay::default(),
+            window: (1920, 1080),
+            points_per_pixel: 1.0,
+            input_source: InputSource::Keyboard,
+            events_logged: 0,
+            quit: false,
+            dirty: true,
+            last_overlay_draw: Instant::now(),
+        };
+        app.model.discovering = true;
+        app.model.has_identity = true;
+        app.sync_model();
+        Ok(app)
+    }
+
+    pub fn set_window(&mut self, size: (i32, i32)) {
+        self.window = size;
+    }
+
+    fn streaming(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Input goes to the game: a stream with its Control Center closed.
+    fn streaming_input(&self) -> bool {
+        self.running.is_some() && !self.overlay.open
+    }
+
+    fn uuid_of(&self, id: u64) -> Option<String> {
+        self.model.get(id).map(|h| h.record.unique_id.clone())
+    }
+
+    fn id_of(&self, uuid: &str) -> Option<u64> {
+        self.ids.get(uuid).copied()
+    }
+
+    // ---------------------------------------------------------------- the interface's model
+
+    /// Brings the interface's PCs in line with `hosts.json` and the engine's polling.
+    fn sync_model(&mut self) {
+        let records = self.store.hosts();
+        let snapshots: HashMap<String, HostSnapshot> = self
+            .hosts
+            .snapshots()
+            .into_iter()
+            .map(|s| (s.entry.shared.unique_id.clone(), s))
+            .collect();
+        let mut keep = Vec::new();
+        for record in records.into_iter().filter(|r| !r.unique_id.is_empty()) {
+            let uuid = record.unique_id.clone();
+            let id = match self.ids.get(&uuid) {
+                Some(id) => *id,
+                None => {
+                    self.next_id += 1;
+                    self.ids.insert(uuid.clone(), self.next_id);
+                    self.next_id
+                }
+            };
+            keep.push(id);
+            if self.model.get(id).is_none() {
+                let mut host = UiHost::new(id, record.clone());
+                // The games Home showed last time, until the PC answers.
+                host.set_classic_apps(self.store.classic_apps(&uuid));
+                self.model.list.push(host);
+            }
+            let Some(host) = self.model.get_mut(id) else {
+                continue;
+            };
+            host.record = record;
+            if let Some(snapshot) = snapshots.get(&uuid) {
+                host.reach = match snapshot.state {
+                    HostReachState::Online => Reach::Online,
+                    HostReachState::Offline => Reach::Offline,
+                    HostReachState::Unknown => Reach::Unknown,
+                };
+                if let Some(info) = &snapshot.server_info {
+                    host.info = Some(info.clone());
+                }
+                host.error = snapshot.unreachable.clone();
+            }
+            host.sync_classic();
+        }
+        self.model.list.retain(|h| keep.contains(&h.id));
+        // A paired PC that is online lists its games for Home at once, as on the desktop.
+        let due: Vec<u64> = self
+            .model
+            .list
+            .iter()
+            .filter(|h| {
+                h.reach == Reach::Online
+                    && h.record.server_certificate.is_some()
+                    && matches!(h.apps, Apps::NotLoaded)
+            })
+            .map(|h| h.id)
+            .collect();
+        for id in due {
+            self.load_apps(id);
+        }
+        self.dirty = true;
+    }
+
+    fn load_apps(&mut self, id: u64) {
+        if let Some(uuid) = self.uuid_of(id) {
+            if let Some(host) = self.model.get_mut(id)
+                && !matches!(host.apps, Apps::Loaded(_))
+            {
+                host.apps = Apps::Loading;
+            }
+            self.hosts.load_apps(&uuid);
+        }
+    }
+
+    // ---------------------------------------------------------------- input
+
+    fn trace(&mut self, e: &SdlEvent) {
+        if self.events_logged >= 300 {
+            return;
+        }
+        let text = match e.kind() {
+            sdl::KEYDOWN | sdl::KEYUP => {
+                let k = e.key();
+                format!(
+                    "key {} sc={} kc=0x{:x}{}",
+                    if e.kind() == sdl::KEYDOWN { "down" } else { "up" },
+                    k.scancode,
+                    k.keycode,
+                    if k.repeat { " repeat" } else { "" }
+                )
+            }
+            sdl::CONTROLLERBUTTONDOWN => format!("pad button {}", e.controller_button()),
+            sdl::MOUSEBUTTONDOWN => {
+                let (b, x, y) = e.mouse_button();
+                format!("click b{b} at {x},{y}")
+            }
+            _ => return,
+        };
+        self.events_logged += 1;
+        logf!("input: {text}");
+    }
+
+    fn egui_key(&mut self, key: Key, pressed: bool, repeat: bool) {
+        self.input.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: Modifiers::NONE,
+        });
+        self.dirty = true;
+    }
+
+    /// A navigation press for the interface: through the launcher, which focuses a page's first
+    /// item when nothing has focus, as the desktop does for a controller.
+    fn nav_tap(&mut self, key: Key) {
+        let events = if self.streaming() {
+            nightjar_desktop_ui::gui::tap(key).to_vec()
+        } else {
+            self.launcher.controller_key(&self.egui, key)
+        };
+        self.input.extend(events);
+        self.dirty = true;
+    }
+
+    fn nav_key(nav: Nav) -> Option<Key> {
+        Some(match nav {
+            Nav::Up => Key::ArrowUp,
+            Nav::Down => Key::ArrowDown,
+            Nav::Left => Key::ArrowLeft,
+            Nav::Right => Key::ArrowRight,
+            Nav::Ok => Key::Enter,
+            Nav::Back => Key::Escape,
+            Nav::Menu => Key::F2,
+            Nav::Delete => Key::Backspace,
+            Nav::Digit(_) | Nav::Dot => return None,
+        })
+    }
+
+    pub fn sdl_event(&mut self, e: &SdlEvent) {
+        self.trace(e);
+        match e.kind() {
+            sdl::QUIT | sdl::APP_TERMINATING => self.quit = true,
+            sdl::APP_WILL_ENTER_BACKGROUND => self.went_to_background(),
+            sdl::APP_DID_ENTER_FOREGROUND => {
+                self.dirty = true;
+                for uuid in self.ids.keys() {
+                    self.hosts.refresh(uuid);
+                }
+            }
+            sdl::WINDOWEVENT => match e.window_event() {
+                sdl::WINDOWEVENT_HIDDEN | sdl::WINDOWEVENT_MINIMIZED => self.went_to_background(),
+                sdl::WINDOWEVENT_CLOSE => self.quit = true,
+                sdl::WINDOWEVENT_SIZE_CHANGED => {
+                    let (w, h) = e.window_size();
+                    if w > 0 && h > 0 {
+                        self.window = (w, h);
+                    }
+                    self.dirty = true;
+                }
+                _ => self.dirty = true,
+            },
+            sdl::KEYDOWN | sdl::KEYUP => self.key(e.kind() == sdl::KEYDOWN, e.key()),
+            sdl::MOUSEMOTION => {
+                let (x, y, _, _) = e.motion();
+                if self.streaming_input() {
+                    let (w, h) = self.window;
+                    self.with_input(|q| {
+                        let _ = q.send_mouse_position(x as i16, y as i16, w as i16, h as i16);
+                    });
+                } else {
+                    self.input_source = InputSource::None;
+                    let at = self.point(x, y);
+                    self.input.push(egui::Event::PointerMoved(at));
+                    self.dirty = true;
+                }
+            }
+            sdl::MOUSEBUTTONDOWN | sdl::MOUSEBUTTONUP => {
+                let down = e.kind() == sdl::MOUSEBUTTONDOWN;
+                let (b, x, y) = e.mouse_button();
+                if self.streaming_input() {
+                    let (w, h) = self.window;
+                    if let Some(button) = input::mouse_button_for(b) {
+                        self.with_input(|q| {
+                            let _ = q.send_mouse_position(x as i16, y as i16, w as i16, h as i16);
+                            let _ = q.send_mouse_button(button, down);
+                        });
+                    }
+                } else {
+                    let button = match b {
+                        3 => PointerButton::Secondary,
+                        2 => PointerButton::Middle,
+                        _ => PointerButton::Primary,
+                    };
+                    let pos = self.point(x, y);
+                    self.input.push(egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: down,
+                        modifiers: Modifiers::NONE,
+                    });
+                    self.dirty = true;
+                }
+            }
+            sdl::MOUSEWHEEL => {
+                let (x, y) = e.wheel();
+                if self.streaming_input() {
+                    self.with_input(|q| {
+                        let _ = q.send_scroll(y.clamp(-127, 127) as i8);
+                    });
+                } else {
+                    self.input.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: vec2(x as f32, y as f32),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: Modifiers::NONE,
+                    });
+                    self.dirty = true;
+                }
+            }
+            sdl::CONTROLLERDEVICEADDED => {
+                if let Some((name, instance_id)) = self.pads.added(self.sdl, e.controller_which()) {
+                    self.toast(format!("Controller connected: {name}"));
+                    if let Some(running) = &self.running {
+                        let pads = &mut self.pads;
+                        running.session.input(|q| pads.announce(q, instance_id));
+                    }
+                }
+            }
+            sdl::CONTROLLERDEVICEREMOVED => {
+                if let Some(number) = self.pads.removed(self.sdl, e.controller_which()) {
+                    self.toast("Controller disconnected".to_owned());
+                    if let Some(running) = &self.running {
+                        let pads = &self.pads;
+                        running.session.input(|q| pads.send_removed(q, number));
+                    }
+                }
+            }
+            sdl::CONTROLLERBUTTONDOWN | sdl::CONTROLLERBUTTONUP => {
+                let down = e.kind() == sdl::CONTROLLERBUTTONDOWN;
+                let which = e.controller_which();
+                let button = e.controller_button();
+                if self.streaming_input() {
+                    let mut menu = false;
+                    if let Some(running) = &self.running {
+                        let pads = &mut self.pads;
+                        menu = running.session.input(|q| pads.button(q, which, button, down));
+                    }
+                    if menu {
+                        self.open_menu();
+                    }
+                } else if down && let Some(key) = input::nav_for_button(button).and_then(Self::nav_key) {
+                    self.input_source = InputSource::Pad(Default::default());
+                    self.nav(key);
+                }
+            }
+            sdl::CONTROLLERAXISMOTION => {
+                let which = e.controller_which();
+                let (axis, value) = e.controller_axis();
+                if self.streaming_input() {
+                    if let Some(running) = &self.running {
+                        let pads = &mut self.pads;
+                        running.session.input(|q| pads.axis(q, which, axis, value));
+                    }
+                } else if let Some(key) = self.pads.stick_nav(which, axis, value).and_then(Self::nav_key) {
+                    self.input_source = InputSource::Pad(Default::default());
+                    self.nav(key);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A window position in the interface's points.
+    fn point(&self, x: i32, y: i32) -> Pos2 {
+        Pos2::new(x as f32 * self.points_per_pixel, y as f32 * self.points_per_pixel)
+    }
+
+    fn with_input(&self, f: impl FnOnce(&mut nightjar_core::input::InputQueue)) {
+        if let Some(running) = &self.running {
+            running.session.input(f);
+        }
+    }
+
+    fn key(&mut self, down: bool, key: sdl::Key) {
+        if self.streaming_input() {
+            if input::is_back_key(&key) || input::is_exit_key(&key) {
+                // A held Back repeats; only its first press opens the Control Center.
+                if down && !key.repeat {
+                    self.open_menu();
+                }
+                return;
+            }
+            if let Some(vk) = input::virtual_key_for(&key) {
+                let modifiers = input::modifiers(key.modifiers);
+                self.with_input(|q| {
+                    let _ = q.send_keyboard(0x8000 | vk, down, modifiers, 0);
+                });
+            }
+            return;
+        }
+        self.input_source = InputSource::Keyboard;
+        let nav = input::nav_for_key(&key);
+        // A held Back must not close what its first press opened.
+        if key.repeat && matches!(nav, Some(Nav::Back)) {
+            return;
+        }
+        match nav {
+            Some(Nav::Digit(d)) => {
+                if down {
+                    self.input.push(egui::Event::Text(char::from(b'0' + d).to_string()));
+                }
+            }
+            Some(Nav::Dot) => {
+                if down {
+                    self.input.push(egui::Event::Text(".".into()));
+                }
+            }
+            Some(nav) => {
+                let Some(k) = Self::nav_key(nav) else {
+                    return;
+                };
+                if matches!(nav, Nav::Up | Nav::Down | Nav::Left | Nav::Right) {
+                    self.sdl.hide_pointer();
+                }
+                if down {
+                    if self.overlay.open && nav == Nav::Back {
+                        self.menu_back();
+                        return;
+                    }
+                    if key.repeat {
+                        self.egui_key(k, true, true);
+                    } else {
+                        self.nav(k);
+                    }
+                } else if !self.overlay.open {
+                    self.egui_key(k, false, false);
+                }
+            }
+            None => {
+                // A USB keyboard's letters and signs, for the address and name fields.
+                let k = key.keycode;
+                if down && (0x20..0x7F).contains(&k) {
+                    let mut c = (k as u8) as char;
+                    if key.modifiers & sdl::KMOD_SHIFT != 0 {
+                        c = c.to_ascii_uppercase();
+                    }
+                    self.input.push(egui::Event::Text(c.to_string()));
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn nav(&mut self, key: Key) {
+        if self.overlay.open && key == Key::Escape {
+            self.menu_back();
+            return;
+        }
+        self.nav_tap(key);
+    }
+
+    // ---------------------------------------------------------------- commands
+
+    fn toast(&mut self, text: String) {
+        if self.streaming() {
+            self.overlay.toast = Some((text, Instant::now()));
+        } else {
+            self.launcher.toast(text);
+        }
+        self.dirty = true;
+    }
+
+    fn unavailable(&mut self) {
+        self.toast("Not available on the TV.".to_owned());
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Launch { host, app, resume }
+            | Command::LaunchUnasked { host, app, resume }
+            | Command::StreamHereToo { host, app, resume } => self.launch(host, app, resume),
+            Command::QuitAndLaunch { host, app, .. } | Command::ContinueHere { host, app } => {
+                // The launch flow closes the running game itself when the PC asks for it.
+                self.launch(host, app, false)
+            }
+            Command::StreamTooAfterFailedMove { host, app } => self.launch(host, app, false),
+            Command::RetryLaunch => {
+                if let Some((host, app, resume)) = self.failed.take() {
+                    self.launch(host, app, resume);
+                }
+            }
+            Command::CancelConnect => {
+                if let Some(connecting) = self.connecting.take() {
+                    connecting.interrupt.interrupt();
+                }
+            }
+            Command::QuitApp { host, .. } | Command::CloseGame(host) => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    self.hosts.quit_app(&uuid);
+                }
+            }
+            Command::Pair(host) => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    let pin = nightjar_core::hosts::pairing::random_pin();
+                    self.launcher.dialog = Dialog::Pairing {
+                        host,
+                        pin: pin.clone(),
+                    };
+                    self.hosts.pair(&uuid, pin);
+                }
+            }
+            Command::CancelPair => {}
+            Command::Unpair(host) => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    self.hosts.unpair(&uuid);
+                }
+            }
+            Command::Remove(host) => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    self.hosts.remove(&uuid);
+                    self.ids.remove(&uuid);
+                }
+                self.sync_model();
+            }
+            Command::Rename { host, alias } => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    self.hosts.rename(&uuid, &alias);
+                }
+            }
+            Command::AddHost(text) => {
+                let text = text.trim().to_owned();
+                if !text.is_empty() {
+                    self.launcher.dialog = Dialog::None;
+                    self.hosts.add_manual(text.clone());
+                    self.launcher.toast(format!("Looking for a PC at {text}…"));
+                }
+            }
+            Command::Wake(host) => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    self.hosts.wake(&uuid);
+                    self.launcher
+                        .toast("Wake-on-LAN sent. The PC can take a minute to come online.".to_owned());
+                }
+            }
+            Command::CancelWake => {}
+            Command::Refresh(host) | Command::ReadAppsAgain(host) => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    self.hosts.refresh(&uuid);
+                    self.hosts.load_apps(&uuid);
+                }
+            }
+            Command::LoadApps(host) => {
+                if matches!(self.model.get(host).map(|h| &h.apps), Some(Apps::NotLoaded)) {
+                    self.load_apps(host);
+                }
+            }
+            Command::OpenApps(host) => {
+                if !matches!(self.model.get(host).map(|h| &h.apps), Some(Apps::Loaded(_))) {
+                    self.load_apps(host);
+                }
+                self.launcher.open(Screen::Apps(host));
+            }
+            Command::RequestArt { host, app, version } => {
+                let uuid = self.uuid_of(host);
+                if let (Some(uuid), Some(h)) = (uuid, self.model.get_mut(host))
+                    && let Some(version) = h.begin_art(app, &version)
+                {
+                    self.hosts.load_cover(&uuid, app, &version);
+                }
+            }
+            Command::SaveSettings => {
+                if let Err(e) = self.store.save_settings(&self.launcher.settings) {
+                    logf!("saving settings failed: {e}");
+                }
+            }
+            Command::HostSettings(host) => {
+                if let Some(h) = self.model.get(host) {
+                    self.launcher.open_host_settings(host, h);
+                }
+            }
+            Command::AppSettings { host, app } => {
+                if let Some(h) = self.model.get(host) {
+                    self.launcher.open_app_settings(host, h, app);
+                }
+            }
+            Command::SaveHostSettings(_)
+            | Command::SaveAppSettings(_)
+            | Command::ResetKeptSettings
+            | Command::SetQuitOnLeave { .. }
+            | Command::PinAddress { .. }
+            | Command::WakeAddresses { .. } => {
+                self.apply_record_command(command);
+            }
+            Command::SaveProfile(_) | Command::SaveProfiles => {
+                if let Err(e) = self.store.save_profiles(&self.launcher.profiles) {
+                    logf!("saving profiles failed: {e}");
+                }
+            }
+            Command::SearchAgain => {
+                self.launcher
+                    .toast("Nightjar keeps looking for PCs on this network.".to_owned());
+            }
+            Command::Quit => self.quit = true,
+            // Game facts, sign-in and the start screen are the desktop's: nothing to do here.
+            Command::OpenOnStart(_)
+            | Command::SetSignIn(_)
+            | Command::SetGameInfoKeys(_)
+            | Command::WantFacts(_)
+            | Command::ConfirmReplace
+            | Command::PinPassed
+            | Command::PinCancelled => {}
+            Command::OpenWebUi(url) => self.launcher.message("Open on another device", url),
+            other => {
+                logf!("command not on the TV: {:?}", std::mem::discriminant(&other));
+                self.unavailable();
+            }
+        }
+    }
+
+    /// A per-PC or per-game setting changed in the interface: written to `hosts.json`, which the
+    /// engine's host manager then reads again.
+    fn apply_record_command(&mut self, command: Command) {
+        match command {
+            // What the PC's or the game's settings page edited, into its record, as the desktop does.
+            Command::SaveHostSettings(host) => {
+                let overrides = &self.launcher.edit_overrides;
+                if let Some(h) = self.model.get_mut(host) {
+                    h.record.settings = (!overrides.is_empty()).then(|| overrides.clone());
+                }
+            }
+            Command::SaveAppSettings(host) => {
+                if let (Some(h), Some(app)) = (self.model.get_mut(host), self.launcher.editing_app.as_ref()) {
+                    h.record
+                        .save_app_settings(&app.uuid, app.id, self.launcher.edit_overrides.clone());
+                }
+            }
+            Command::ResetKeptSettings => {
+                self.model.list.iter_mut().for_each(|h| h.record.clear_own_settings());
+            }
+            Command::SetQuitOnLeave { host, uuid, id, enabled } => {
+                if let Some(h) = self.model.get_mut(host) {
+                    h.record.set_quit_on_leave(&uuid, id, enabled);
+                }
+            }
+            Command::PinAddress { host, address } => {
+                if let Some(h) = self.model.get_mut(host) {
+                    h.record.pinned_address = address;
+                }
+            }
+            Command::WakeAddresses { host, macs } => {
+                if let Some(h) = self.model.get_mut(host) {
+                    h.record.own_wake_macs = macs;
+                }
+            }
+            _ => {}
+        }
+        let records: Vec<_> = self.model.list.iter().map(|h| h.record.clone()).collect();
+        match self.store.save_hosts(&records) {
+            Ok(()) => self.hosts.reload(),
+            Err(e) => logf!("saving the PCs failed: {e}"),
+        }
+    }
+
+    fn launch(&mut self, host: u64, app_id: i32, resume: bool) {
+        if self.connecting.is_some() || self.running.is_some() {
+            return;
+        }
+        let Some(h) = self.model.get(host) else {
+            return;
+        };
+        let Some(uuid) = self.uuid_of(host) else {
+            return;
+        };
+        let app = match &h.apps {
+            Apps::Loaded(apps) => apps.iter().find(|a| a.id == app_id).cloned(),
+            _ => None,
+        };
+        let Some(app) = app else {
+            self.launcher
+                .message("Can’t start", "The game is not in the PC’s list. Load the games again.");
+            return;
+        };
+        let Some(address) = self.hosts.address(&uuid) else {
+            return;
+        };
+        // The PC's and the game's own settings over the shared ones, as the desktop starts them.
+        let mut settings = h.record.settings(&self.launcher.settings);
+        if let Some(overrides) = h.record.app_settings(&app.uuid, app.id) {
+            settings = overrides.apply(&settings);
+        }
+        let options = StreamOptions::from_settings(&settings, self.multichannel);
+        logf!(
+            "launch {} on {}: {}x{}@{} {} kbps {}",
+            app.name,
+            h.display_name(),
+            options.width,
+            options.height,
+            options.fps,
+            options.bitrate_kbps,
+            options.codec_name()
+        );
+        let interrupt = Interrupt::default();
+        self.connecting = Some(Connecting {
+            view: ConnectingView {
+                app: app.name.clone(),
+                host: h.display_name().to_owned(),
+                stage: "Connecting".to_owned(),
+                host_id: host,
+                app_id,
+            },
+            interrupt: interrupt.clone(),
+            launch: (host, app_id, resume),
+        });
+        let request = stream::Request {
+            uuid: uuid.clone(),
+            address,
+            app,
+            options,
+            gamepad_mask: self.pads.mask().max(1),
+        };
+        stream::start(self.hosts.client(&uuid), request, self.tx.clone(), interrupt);
+        self.dirty = true;
+    }
+
+    // ---------------------------------------------------------------- the stream
+
+    fn open_menu(&mut self) {
+        if self.running.is_none() {
+            return;
+        }
+        self.overlay.open = true;
+        self.overlay.page = MenuPage::Grid;
+        self.overlay.focus_first = true;
+        self.dirty = true;
+    }
+
+    fn close_menu(&mut self) {
+        self.overlay.open = false;
+        self.overlay.center.closed();
+        self.overlay.page = MenuPage::Grid;
+        self.dirty = true;
+    }
+
+    fn menu_back(&mut self) {
+        if self.overlay.page == MenuPage::Grid {
+            self.close_menu();
+        } else {
+            self.overlay.page = MenuPage::Grid;
+            self.overlay.focus_first = true;
+        }
+        self.dirty = true;
+    }
+
+    /// Ends the stream; `quit` also closes the game. `message` explains why, if it wasn't asked.
+    fn end_stream(&mut self, quit: bool, message: Option<String>) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        self.close_menu();
+        self.overlay.sample = None;
+        self.overlay.poor = false;
+        let uuid = running.uuid.clone();
+        let client = if quit { self.hosts.client(&uuid).ok() } else { None };
+        stream::stop(running, client);
+        if let Some(message) = message {
+            self.launcher.message("Stream ended", message);
+        }
+        if let Some(id) = self.id_of(&uuid) {
+            self.hosts.refresh(&uuid);
+            self.load_apps(id);
+        }
+        self.dirty = true;
+    }
+
+    fn reconnect(&mut self) {
+        let launch = self.running_launch;
+        self.end_stream(false, None);
+        if let Some((host, app, _)) = launch {
+            self.launch(host, app, true);
+        }
+    }
+
+    fn went_to_background(&mut self) {
+        if self.running.is_some() {
+            logf!("went to the background: stopping the stream, the game keeps running");
+            self.end_stream(
+                false,
+                Some("The stream stopped when Nightjar went to the background. The game is still running on the PC: choose it to continue.".into()),
+            );
+        }
+        if let Some(connecting) = self.connecting.take() {
+            connecting.interrupt.interrupt();
+        }
+    }
+
+    fn menu_chosen(&mut self, chosen: Chosen) {
+        match chosen {
+            Chosen::Tile("overlay") => {
+                self.launcher.settings.overlay = !self.launcher.settings.overlay;
+                let _ = self.store.save_settings(&self.launcher.settings);
+            }
+            Chosen::Tile("reconnect") => self.reconnect(),
+            Chosen::Tile("controller_mouse") => {
+                let on = !self.pads.mouse_active();
+                if let Some(running) = &self.running {
+                    let pads = &mut self.pads;
+                    running.session.input(|q| pads.set_mouse(q, on));
+                }
+                self.close_menu();
+                self.toast(if on {
+                    "Controller mouse on: the left stick moves, A clicks, B right-clicks, the right stick scrolls.".to_owned()
+                } else {
+                    "Controller mouse off.".to_owned()
+                });
+            }
+            Chosen::Tile("shortcuts") => {
+                self.overlay.page = MenuPage::Shortcuts;
+                self.overlay.focus_first = true;
+            }
+            Chosen::Tile("server_commands") => {
+                self.overlay.page = MenuPage::Commands;
+                self.overlay.focus_first = true;
+            }
+            Chosen::Tile("disconnect") => self.end_stream(false, None),
+            Chosen::Tile("picture") => {
+                self.toast("Picture: the TV’s settings key opens its picture settings.".to_owned())
+            }
+            Chosen::Tile(id) => {
+                if let Some(exit) = [HostExit::End, HostExit::CloseGame, HostExit::QuitApp]
+                    .into_iter()
+                    .find(|exit| stream_menu::exit_id(*exit) == id)
+                {
+                    self.overlay.page = MenuPage::Confirm(exit);
+                    self.overlay.focus_first = true;
+                } else {
+                    self.unavailable();
+                }
+            }
+            Chosen::Shortcut(_) | Chosen::Add => self.unavailable(),
+        }
+    }
+
+    fn menu_leave(&mut self, leave: Leave) {
+        match leave {
+            Leave::Close => self.close_menu(),
+            Leave::Disconnect => self.end_stream(false, None),
+            Leave::Exit(exit) => {
+                self.overlay.page = MenuPage::Confirm(exit);
+                self.overlay.focus_first = true;
+            }
+        }
+    }
+
+    fn menu_confirmed(&mut self, exit: HostExit, yes: bool) {
+        if !yes {
+            self.overlay.page = MenuPage::Grid;
+            self.overlay.focus_first = true;
+            return;
+        }
+        match exit {
+            HostExit::End => self.end_stream(false, None),
+            HostExit::CloseGame | HostExit::QuitApp => self.end_stream(true, None),
+        }
+    }
+
+    // ---------------------------------------------------------------- worker events
+
+    pub fn pump(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.dirty = true;
+            self.on_event(event);
+        }
+        if self
+            .overlay
+            .toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4))
+        {
+            self.overlay.toast = None;
+            self.dirty = true;
+        }
+        if self.running.is_some() {
+            self.update_stats();
+        }
+        if self.streaming_input()
+            && self.pads.mouse_active()
+            && let Some(running) = &self.running
+        {
+            let pads = &mut self.pads;
+            let now = Instant::now();
+            running.session.input(|q| pads.mouse_tick(q, now));
+        }
+        if self
+            .overlay
+            .shortcut_held
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(80))
+        {
+            self.release_shortcut();
+        }
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::HostsChanged => self.sync_model(),
+            Event::Added { result } => {
+                self.sync_model();
+                match result {
+                    Ok(name) => self.launcher.toast(format!("Added {name}.")),
+                    Err(e) => self.launcher.message("PC not found", e),
+                }
+            }
+            Event::Paired { uuid, result } => {
+                self.sync_model();
+                if let Some(id) = self.id_of(&uuid)
+                    && self.launcher.pairing_finished(id, result)
+                {
+                    self.load_apps(id);
+                }
+            }
+            Event::Apps { uuid, result } => {
+                if let Some(id) = self.id_of(&uuid)
+                    && let Some(host) = self.model.get_mut(id)
+                {
+                    match result {
+                        Ok((mut apps, info)) => {
+                            apps.sort_by_key(|a| a.host_index.unwrap_or(u32::MAX));
+                            host.info = Some(info);
+                            // Home's games for a PC without the native library, kept for when it is off.
+                            if host.record.server_certificate.is_some() {
+                                let classic = ClassicApps::of(&apps);
+                                if host.set_classic_apps(Some(classic.clone()))
+                                    && let Err(e) = self.store.save_classic_apps(&uuid, &classic)
+                                {
+                                    logf!("saving the games of {uuid} failed: {e}");
+                                }
+                            }
+                            host.apps = Apps::Loaded(Arc::new(apps));
+                        }
+                        Err(e) => host.apps = Apps::Failed(e),
+                    }
+                }
+            }
+            Event::Cover {
+                uuid,
+                app_id,
+                version,
+                image,
+                ambient,
+            } => {
+                let Some(id) = self.id_of(&uuid) else {
+                    return;
+                };
+                let egui = self.egui.clone();
+                if let Some(host) = self.model.get_mut(id)
+                    && host.art_versions.get(&app_id) == Some(&version)
+                {
+                    let glow = nightjar_desktop_ui::ambient::glow_of(&ambient);
+                    Arc::make_mut(&mut host.ambient_glow).insert(app_id, glow);
+                    let ambient = egui.load_texture(
+                        format!("ambient-{id}-{app_id}"),
+                        ambient,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    let ambient_id = ambient.id();
+                    Arc::make_mut(&mut host.ambient).insert(app_id, ambient);
+                    let art = egui.load_texture(
+                        format!("art-{id}-{app_id}"),
+                        image.clone(),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    nightjar_desktop_ui::ambient::register_cover(
+                        &egui,
+                        Some(art.id()),
+                        Some(ambient_id),
+                        &image,
+                    );
+                    Arc::make_mut(&mut host.art).insert(app_id, Art::Ready(art));
+                }
+            }
+            Event::CoverMissing { uuid, app_id } => {
+                if let Some(id) = self.id_of(&uuid)
+                    && let Some(host) = self.model.get_mut(id)
+                {
+                    Arc::make_mut(&mut host.art).insert(app_id, Art::Missing);
+                }
+            }
+            Event::Quit { uuid, result } => {
+                if let Err(e) = result {
+                    self.launcher.message("The game was not closed", e);
+                }
+                if let Some(id) = self.id_of(&uuid) {
+                    self.hosts.refresh(&uuid);
+                    self.load_apps(id);
+                }
+            }
+            Event::Woke { result } => {
+                if let Err(e) = result {
+                    self.launcher.message("Wake-on-LAN failed", e);
+                }
+            }
+            Event::Stage(stage) => {
+                if let Some(connecting) = self.connecting.as_mut() {
+                    connecting.view.stage = stage;
+                }
+            }
+            Event::StreamStarted(running) => {
+                let Some(connecting) = self.connecting.take() else {
+                    // Cancelled while it started.
+                    stream::stop(*running, None);
+                    return;
+                };
+                logf!("stream started: {} ({})", running.app_name, running.codec);
+                let pads = &mut self.pads;
+                running.session.input(|q| {
+                    // Every stream starts with the controllers playing, not as a mouse.
+                    pads.set_mouse(q, false);
+                    pads.announce_all(q);
+                });
+                self.running_launch = Some(connecting.launch);
+                self.overlay = Overlay {
+                    bitrate_kbps: running.bitrate_kbps,
+                    ..Overlay::default()
+                };
+                self.running = Some(*running);
+                let hint = if self.pads.count() == 0 {
+                    "BACK on the remote opens the Control Center."
+                } else {
+                    "BACK on the remote, or Start + Back + LB + RB, opens the Control Center."
+                };
+                self.overlay.toast = Some((hint.to_owned(), Instant::now()));
+            }
+            Event::StreamFailed(message) => {
+                if let Some(connecting) = self.connecting.take() {
+                    self.failed = Some(connecting.launch);
+                    self.launcher.start_failed(connecting.view, message, None);
+                }
+            }
+            Event::StreamEnded { message } => {
+                if self.running.is_some() {
+                    let graceful = message == stream::termination_text(0);
+                    self.end_stream(false, (!graceful).then_some(message));
+                }
+            }
+            Event::Rumble {
+                controller,
+                low,
+                high,
+            } => self.pads.rumble(self.sdl, controller, low, high),
+            Event::ConnectionPoor(poor) => self.overlay.poor = poor,
+            Event::Bitrate(result) => {
+                self.overlay.bitrate_busy = false;
+                match result {
+                    Ok(kbps) => {
+                        self.overlay.bitrate_kbps = kbps;
+                        if let Some(running) = self.running.as_mut() {
+                            running.bitrate_kbps = kbps;
+                        }
+                        self.toast(format!("Bitrate {} Mbps", kbps / 1000));
+                    }
+                    Err(e) => self.toast(format!("The PC kept its bitrate: {e}")),
+                }
+            }
+        }
+    }
+
+    fn update_stats(&mut self) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .overlay
+            .sample
+            .is_some_and(|(at, ..)| now.duration_since(at) < Duration::from_secs(1))
+        {
+            return;
+        }
+        let stats = running.session.stats();
+        let decoded = running.media.frames.load(std::sync::atomic::Ordering::Relaxed);
+        let received = stats.video.frames_completed;
+        let (rx_fps, dec_fps) = match self.overlay.sample {
+            Some((at, r, d)) => {
+                let dt = now.duration_since(at).as_secs_f64().max(0.001);
+                (
+                    received.saturating_sub(r) as f64 / dt,
+                    decoded.saturating_sub(d) as f64 / dt,
+                )
+            }
+            None => (0.0, 0.0),
+        };
+        self.overlay.sample = Some((now, received, decoded));
+        let drops = stats.video.frame_drops;
+        let frames = (rx_fps + 0.5) as u64;
+        let sample = nightjar_policy::stats::Stats {
+            now_ms: self.overlay.started.elapsed().as_millis() as u64,
+            recent_video: rx_fps > 0.5,
+            poor_connection: self.overlay.poor,
+            fps: running.fps,
+            loss_percent: Some(if frames > 0 {
+                (drops.saturating_sub(self.overlay.health_drops) as f32 * 100.0 / frames as f32).min(100.0)
+            } else {
+                0.0
+            }),
+            jitter_ms: stats.rtt.map(|(_, var)| var.as_secs_f32() * 1000.0),
+            queue_ms: Some(stats.decode_queue_len as f32 * 1000.0 / running.fps.max(1) as f32),
+            received_fps: Some(rx_fps as f32),
+            released_fps: Some(dec_fps as f32),
+            ..Default::default()
+        };
+        self.overlay.health_drops = drops;
+        self.overlay.health.add(&sample);
+        let rtt = stats.rtt.map_or_else(
+            || "–".to_owned(),
+            |(rtt, var)| format!("{} ms ± {}", rtt.as_millis(), var.as_millis()),
+        );
+        self.overlay.stats = vec![
+            (
+                "Video".into(),
+                format!(
+                    "{}×{} · {} fps · {}{}",
+                    running.width,
+                    running.height,
+                    running.fps,
+                    running.codec,
+                    if running.media.hdr_active() { " HDR" } else { "" }
+                ),
+            ),
+            ("Received".into(), format!("{rx_fps:.1} fps")),
+            ("Decoded".into(), format!("{dec_fps:.1} fps")),
+            ("Round trip".into(), rtt),
+            (
+                "Frames lost".into(),
+                format!("{} · recovered {}", stats.video.frame_drops, stats.video.packets_recovered),
+            ),
+        ];
+        self.dirty = true;
+    }
+
+    // ---------------------------------------------------------------- drawing
+
+    /// How long the main loop may wait for an SDL event.
+    pub fn wait_ms(&self) -> i32 {
+        if self.streaming() { 4 } else { 8 }
+    }
+
+    /// Whether to draw this round: always on Nightjar's screens (vsync paces them), and over a
+    /// stream only when the overlay changed, at most ten times a second.
+    pub fn needs_frame(&mut self) -> bool {
+        if !self.streaming() {
+            return true;
+        }
+        let overlay = self.overlay.open
+            || self.overlay.toast.is_some()
+            || self.launcher.settings.overlay
+            || self.overlay.poor;
+        let due = overlay && self.last_overlay_draw.elapsed() > Duration::from_millis(100);
+        if self.dirty || due || !self.input.is_empty() {
+            self.dirty = false;
+            self.last_overlay_draw = Instant::now();
+            return true;
+        }
+        false
+    }
+
+    pub fn transparent(&self) -> bool {
+        self.streaming()
+    }
+
+    /// The input gathered since the last frame.
+    pub fn take_input(&mut self) -> Vec<egui::Event> {
+        std::mem::take(&mut self.input)
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
+        self.points_per_pixel = 1.0 / ui.ctx().pixels_per_point().max(0.01);
+        if self.streaming() {
+            self.draw_overlay(ui.ctx());
+            return;
+        }
+        let view = View {
+            hosts: &self.model,
+            pads: &self.pads_view,
+            connecting: self.connecting.as_ref().map(|c| c.view.clone()),
+            waking: None,
+        };
+        let commands = self.launcher.ui(ui, view);
+        self.commands.extend(commands);
+    }
+
+    /// Carries out what the last frame's interface asked for.
+    pub fn after_frame(&mut self) {
+        for command in std::mem::take(&mut self.commands) {
+            self.command(command);
+        }
+    }
+
+    fn draw_overlay(&mut self, ctx: &egui::Context) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let title = running.app_name.clone();
+        let line = format!("{}×{} · {} fps · {}", running.width, running.height, running.fps, running.codec);
+        let runtime_bitrate = running.runtime_bitrate;
+        let commands: Vec<String> = running.server_commands.clone();
+        if self.launcher.settings.overlay && !self.overlay.stats.is_empty() {
+            stream_hud::stats(
+                ctx,
+                Align2::LEFT_TOP,
+                vec2(24.0, 24.0),
+                stream_hud::Stats::Lines {
+                    title: &title,
+                    lines: &self.overlay.stats,
+                },
+            );
+        }
+        if self.overlay.poor {
+            stream_hud::toast(ctx, "Poor connection");
+        } else if let Some((text, _)) = &self.overlay.toast {
+            stream_hud::toast(ctx, text);
+        }
+        if !self.overlay.open {
+            return;
+        }
+        let available = stream_menu::Available {
+            mouse: (self.pads.count() > 0).then(|| self.pads.mouse_active()),
+            overlay: self.launcher.settings.overlay,
+            shortcuts: true,
+            microphone: None,
+            quality: runtime_bitrate,
+            clipboard: false,
+            image_clipboard: false,
+            commands: commands.iter().any(|c| !c.is_empty()),
+            session: false,
+            host_audio: false,
+            controller_audio: false,
+            usb: false,
+            controller_settings: false,
+            guests: false,
+            suspend: None,
+            dvr: None,
+            exits: vec![HostExit::QuitApp],
+        };
+        let shortcuts = self.store.shortcuts();
+        let dock = stream_menu::dock(&available, shortcuts.data.len(), &Default::default(), &Gates::default());
+        let page = self.overlay.page;
+        let focus_first = std::mem::take(&mut self.overlay.focus_first);
+        let heading = match page {
+            MenuPage::Grid => title.clone(),
+            MenuPage::Confirm(_) => "Quit the game?".to_owned(),
+            MenuPage::Shortcuts => "Keyboard shortcuts".to_owned(),
+            MenuPage::Commands | MenuPage::ConfirmCommand(_) => "PC commands".to_owned(),
+            MenuPage::Doctor => "Stream Doctor".to_owned(),
+        };
+        // The Doctor's verdict, from what this stream measured.
+        let (diagnosis, technical) = if page == MenuPage::Doctor {
+            let report = self.overlay.health.report(self.overlay.started.elapsed().as_millis() as u64);
+            let facts = nightjar_policy::doctor_v2::StreamFacts {
+                width: running.width,
+                height: running.height,
+                fps: running.fps,
+                hdr: running.media.hdr_active(),
+                ten_bit: false,
+                pyrowave: false,
+                packed_from_memory: false,
+                screen_width: crate::settings::TV_DISPLAY.width,
+                screen_height: crate::settings::TV_DISPLAY.height,
+            };
+            let device = nightjar_policy::doctor_v2::DeviceFacts {
+                platform: nightjar_policy::doctor_v2::Platform::Linux,
+                constrained: true,
+                metalfx: false,
+                upscaler: nightjar_policy::doctor_v2::ActiveUpscaler::Off,
+                receive_buffer: None,
+            };
+            let can = nightjar_policy::doctor_v2::Abilities {
+                bitrate: runtime_bitrate,
+                live_kbps: self.overlay.bitrate_kbps,
+                resize: false,
+            };
+            let diagnosis = nightjar_policy::doctor_v2::diagnose(&report, None, &facts, &device, &can);
+            let technical = self.overlay.stats.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
+            (Some(diagnosis), technical)
+        } else {
+            (None, String::new())
+        };
+        let doctor_busy = self.overlay.bitrate_busy;
+        let undo_bitrate = self.overlay.doctor_undo_kbps.is_some();
+        let mut doctor_action = None;
+        let frame = center::Frame {
+            title: &heading,
+            line: &line,
+            surface: Surface::Baked,
+            input: self.input_source,
+            sub_page: page != MenuPage::Grid,
+        };
+        let (mut chosen, mut confirmed, mut leave) = (None, None, None);
+        let (mut send, mut run, mut next) = (None, None, None);
+        let mut kbps = self.overlay.bitrate_kbps;
+        let slider_enabled = !self.overlay.bitrate_busy;
+        let mut slid = false;
+        let overlay_on = self.launcher.settings.overlay;
+        let mut row_chosen: Option<&'static str> = None;
+        let shown = center::show(
+            ctx,
+            &mut self.overlay.center,
+            &dock,
+            &frame,
+            |ui, module| match page {
+                MenuPage::Grid => {
+                    chosen = stream_menu::cards(ui, &dock, module, &shortcuts, None, focus_first);
+                    let slider = dock.page(module).is_some_and(|p| {
+                        p.cards.iter().any(|cell| {
+                            matches!(cell, Cell::Tile { id, .. } if *id == stream_menu::SLIDER)
+                        })
+                    });
+                    if slider && runtime_bitrate {
+                        ui.add_space(cards::GAP);
+                        cards::wide(ui, Icon::Gauge, "Quality", None, |ui| {
+                            slid = bitrate_slider(ui, &mut kbps, slider_enabled);
+                        });
+                    }
+                    // The page's rows, as the desktop draws them (app/control_center/pages.rs), for
+                    // what a TV does: exporting statistics and Help are the desktop's.
+                    let rows: Vec<&'static str> = dock
+                        .page(module)
+                        .map(|p| p.rows.iter().copied().filter(|id| matches!(*id, "picture" | "reconnect")).collect())
+                        .unwrap_or_default();
+                    if module == Module::Picture {
+                        ui.add_space(cards::GAP);
+                        if menu_style::action(ui, Icon::Gauge, "Why did my stream stutter?", None).clicked() {
+                            next = Some(MenuPage::Doctor);
+                        }
+                    }
+                    if !rows.is_empty() {
+                        ui.add_space(cards::GAP);
+                        menu_style::group(ui, |ui| {
+                            for id in rows {
+                                let clicked = match id {
+                                    "picture" => {
+                                        let label = if overlay_on {
+                                            "Performance overlay: On"
+                                        } else {
+                                            "Performance overlay: Off"
+                                        };
+                                        menu_style::action(ui, Icon::Overlay, label, None).clicked()
+                                    }
+                                    _ => menu_style::action(ui, Icon::Reconnect, "Reconnect", None).clicked(),
+                                };
+                                if clicked {
+                                    row_chosen = Some(id);
+                                }
+                            }
+                        });
+                    }
+                }
+                MenuPage::Confirm(exit) => {
+                    confirmed = stream_menu::confirm(ui, exit, focus_first).map(|yes| (exit, yes));
+                }
+                MenuPage::Doctor => {
+                    if let Some(diagnosis) = &diagnosis {
+                        doctor_action = nightjar_desktop_ui::ui::doctor_card::show(
+                            ui,
+                            &nightjar_desktop_ui::ui::doctor_card::View {
+                                diagnosis,
+                                host: None,
+                                owner: true,
+                                upscaler: nightjar_policy::doctor_v2::ActiveUpscaler::Off,
+                                busy: doctor_busy,
+                                undo_bitrate,
+                                undo_resolution: false,
+                                replaced: false,
+                                technical: &technical,
+                            },
+                        );
+                    }
+                }
+                MenuPage::Shortcuts => match stream_menu::shortcuts_page(ui, &shortcuts, focus_first) {
+                    Some(stream_menu::ShortcutChoice::Send(shortcut)) => send = Some(shortcut.keys.clone()),
+                    Some(_) => next = Some(MenuPage::Shortcuts),
+                    None => {}
+                },
+                MenuPage::Commands => {
+                    for (index, name) in commands.iter().enumerate() {
+                        if !name.is_empty() && menu_style::action(ui, Icon::Terminal, name, None).clicked() {
+                            next = Some(MenuPage::ConfirmCommand(index));
+                        }
+                    }
+                }
+                MenuPage::ConfirmCommand(index) => {
+                    let name = commands.get(index).cloned().unwrap_or_default();
+                    menu_style::text_block(ui, &format!("Run ‘{name}’ on the PC?"));
+                    ui.horizontal(|ui| {
+                        let yes = menu_style::button(ui, "Run command");
+                        let no = menu_style::button(ui, "Cancel");
+                        if focus_first {
+                            no.request_focus();
+                        }
+                        if yes.clicked() {
+                            run = Some(index);
+                        }
+                        if no.clicked() {
+                            next = Some(MenuPage::Commands);
+                        }
+                    });
+                }
+            },
+            |ui| {
+                if page == MenuPage::Grid {
+                    leave = stream_menu::dock_footer(ui, &dock, Some("BACK"));
+                }
+            },
+        );
+        self.overlay.bitrate_kbps = kbps;
+        if slid {
+            self.set_bitrate(kbps);
+        }
+        match doctor_action {
+            Some(nightjar_desktop_ui::ui::doctor_card::Action::Apply(
+                nightjar_policy::doctor_v2::Remedy::BitrateStepdown { target_kbps, .. },
+            )) => {
+                self.overlay.doctor_undo_kbps = Some(self.overlay.bitrate_kbps);
+                self.set_bitrate(target_kbps);
+            }
+            Some(nightjar_desktop_ui::ui::doctor_card::Action::UndoBitrate) => {
+                if let Some(kbps) = self.overlay.doctor_undo_kbps.take() {
+                    self.set_bitrate(kbps);
+                }
+            }
+            Some(_) => self.unavailable(),
+            None => {}
+        }
+        match row_chosen {
+            Some("picture") => self.menu_chosen(Chosen::Tile("overlay")),
+            Some("reconnect") => self.reconnect(),
+            _ => {}
+        }
+        if shown.scrim_clicked {
+            self.close_menu();
+        }
+        if let Some(Chosen::Tile("bitrate")) = chosen {
+            self.overlay.center.select(ctx, Module::Picture);
+        } else if let Some(chosen) = chosen {
+            self.menu_chosen(chosen);
+        }
+        if let Some((exit, yes)) = confirmed {
+            self.menu_confirmed(exit, yes);
+        }
+        if let Some(leave) = leave {
+            self.menu_leave(leave);
+        }
+        if let Some(keys) = send {
+            self.close_menu();
+            self.send_shortcut(&keys);
+        }
+        if let Some(index) = run {
+            self.run_command(index);
+            self.overlay.page = MenuPage::Commands;
+        }
+        if let Some(page) = next {
+            self.overlay.page = page;
+            self.overlay.focus_first = true;
+        }
+    }
+
+    /// Asks the PC for another bitrate mid-stream; its answer comes back as `Event::Bitrate`.
+    fn set_bitrate(&mut self, kbps: u32) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        self.overlay.bitrate_busy = true;
+        let client = running.client.detached();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = client.set_bitrate(kbps).map_err(|e| e.to_string());
+            let _ = tx.send(Event::Bitrate(result));
+        });
+    }
+
+    /// Presses a saved shortcut's keys on the PC; they are let go of a moment later (`pump`).
+    fn send_shortcut(&mut self, names: &[String]) {
+        let Some(codes) = names
+            .iter()
+            .map(|name| nightjar_policy::shortcuts::key_code(name))
+            .collect::<Option<Vec<u16>>>()
+        else {
+            self.toast("This shortcut has a key the TV cannot send.".to_owned());
+            return;
+        };
+        let mut codes = codes;
+        // Modifiers first, as a hand presses them.
+        codes.sort_by_key(|code| key_modifier(*code) == 0);
+        let mut held = 0u8;
+        self.with_input(|q| {
+            for code in &codes {
+                held |= key_modifier(*code);
+                let _ = q.send_keyboard(0x8000 | code, true, held, 0);
+            }
+        });
+        self.overlay.shortcut_held = Some((codes, Instant::now()));
+    }
+
+    fn release_shortcut(&mut self) {
+        let Some((codes, _)) = self.overlay.shortcut_held.take() else {
+            return;
+        };
+        self.with_input(|q| {
+            let mut held = codes.iter().fold(0, |m, c| m | key_modifier(*c));
+            for code in codes.iter().rev() {
+                held &= !key_modifier(*code);
+                let _ = q.send_keyboard(0x8000 | code, false, held, 0);
+            }
+        });
+    }
+
+    fn run_command(&mut self, index: usize) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let payload = if running.one_byte_commands {
+            vec![index as u8]
+        } else {
+            vec![index as u8, 0, 0, 0]
+        };
+        let sent = running
+            .session
+            .send(nightjar_core::control::ClientMessage::ServerCommand(payload));
+        let name = running.server_commands.get(index).cloned().unwrap_or_default();
+        self.toast(match sent {
+            Ok(()) => format!("Sent ‘{name}’ to the PC."),
+            Err(e) => format!("Could not send the command: {e}"),
+        });
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.session.stop();
+            running.media.unload();
+        }
+        if let Some(connecting) = self.connecting.take() {
+            connecting.interrupt.interrupt();
+        }
+        self.pads.close_all(self.sdl);
+        let _ = self.store.save_settings(&self.launcher.settings);
+        self.hosts.shutdown();
+    }
+}
+
+/// The modifier mask a Windows virtual key holds down (`modifier::*`), 0 for any other key.
+fn key_modifier(code: u16) -> u8 {
+    use nightjar_core::input::packets::modifier;
+    match code {
+        0x10 | 0xA0 | 0xA1 => modifier::SHIFT,
+        0x11 | 0xA2 | 0xA3 => modifier::CTRL,
+        0x12 | 0xA4 | 0xA5 => modifier::ALT,
+        0x5B | 0x5C => modifier::META,
+        _ => 0,
+    }
+}
