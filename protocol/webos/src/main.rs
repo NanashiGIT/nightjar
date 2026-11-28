@@ -12,6 +12,7 @@ mod media;
 mod ndl;
 mod opus;
 mod paths;
+mod power;
 mod sdl;
 mod settings;
 mod stream;

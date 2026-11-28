@@ -72,6 +72,10 @@ pub enum Event {
     Curtain(rubylight_protocol::launch_curtain::CurtainState),
     /// A line to show from a worker.
     Toast(String),
+    /// A sleep, restart, shut down or host update worker's answer.
+    Power(crate::power::Answer),
+    /// The PC's answer to approving or denying a device waiting to pair.
+    PairingAnswer { uuid: String, request: String, name: String, denied: bool, result: Result<(), String> },
     /// Quick Suspend's state or refusal (0x554B).
     Suspend(rubylight_protocol::quick_suspend::HostState),
     /// Instant Replay's state, and a clip the PC saved (0x554A).
@@ -164,6 +168,9 @@ pub struct App<'a> {
     model: UiHosts,
     /// The interface's PC ids, by the PC's unique id.
     ids: HashMap<String, u64>,
+    /// Each sleep or PC power offer's token time, by its `ask`, with the wall clock the
+    /// interface's copy drops.
+    handed: HashMap<u64, nightjar_core::hosts::power::Handed>,
     next_id: u64,
     pads_view: PadsView,
     multichannel: bool,
@@ -221,6 +228,7 @@ impl<'a> App<'a> {
             launcher,
             model: UiHosts::without_discovery(Vec::new(), waker),
             ids: HashMap::new(),
+            handed: HashMap::new(),
             next_id: 0,
             pads_view: PadsView::default(),
             multichannel,
@@ -759,6 +767,30 @@ impl<'a> App<'a> {
                 }
             }
             Command::CancelPair => {}
+            Command::SleepOffer { host, ask } => self.power(host, ask, None, None),
+            Command::Sleep { host, ask, token, at } => {
+                let at = self.handed_at(ask, at);
+                self.power(host, ask, None, Some((token, at)));
+            }
+            Command::PcPowerOffer { host, ask, action } => self.power(host, ask, Some(action), None),
+            Command::PcPower { host, ask, action, token, at } => {
+                let at = self.handed_at(ask, at);
+                self.power(host, ask, Some(action), Some((token, at)));
+            }
+            Command::InstallUpdate { host } => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    let name = self.host_name(host);
+                    let client = self.hosts.client(&uuid);
+                    let send = crate::power::sender(self.tx.clone());
+                    std::thread::spawn(move || crate::power::install_update(client, uuid, name, send));
+                }
+            }
+            Command::ApprovePairing { host, request, name, pin } => {
+                self.answer_pairing(host, request, name, Some(pin));
+            }
+            Command::DenyPairing { host, request, name } => {
+                self.answer_pairing(host, request, name, None);
+            }
             Command::Unpair(host) => {
                 if let Some(uuid) = self.uuid_of(host) {
                     self.hosts.unpair(&uuid);
@@ -864,6 +896,57 @@ impl<'a> App<'a> {
                 self.unavailable();
             }
         }
+    }
+
+    fn host_name(&self, id: u64) -> String {
+        self.model
+            .get(id)
+            .map(|h| h.display_name().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The token time an offer kept, or the interface's monotonic copy of it.
+    fn handed_at(&mut self, ask: u64, at: nightjar_desktop_ui::hosts_model::Handed) -> nightjar_core::hosts::power::Handed {
+        self.handed
+            .remove(&ask)
+            .unwrap_or_else(|| nightjar_core::hosts::power::Handed::from_instant(at.0))
+    }
+
+    /// Asks the PC for a sleep (`action: None`) or power token, or spends one, on a worker.
+    fn power(
+        &mut self,
+        host: u64,
+        ask: u64,
+        action: Option<nightjar_core::http::PcPower>,
+        token: Option<(String, nightjar_core::hosts::power::Handed)>,
+    ) {
+        let Some(uuid) = self.uuid_of(host) else {
+            return;
+        };
+        let name = self.host_name(host);
+        let client = self.hosts.client(&uuid);
+        let send = crate::power::sender(self.tx.clone());
+        std::thread::spawn(move || crate::power::run(client, uuid, ask, name, action, token, send));
+    }
+
+    /// Approves (with the PIN the device shows) or denies a device waiting to pair with the PC.
+    fn answer_pairing(&mut self, host: u64, request: String, name: String, pin: Option<String>) {
+        let Some(uuid) = self.uuid_of(host) else {
+            return;
+        };
+        let client = self.hosts.client(&uuid);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let denied = pin.is_none();
+            let result = client.and_then(|c| {
+                match &pin {
+                    Some(pin) => c.approve_pairing(&request, pin).map(|_| ()),
+                    None => c.deny_pairing(&request).map(|_| ()),
+                }
+                .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(Event::PairingAnswer { uuid, request, name, denied, result });
+        });
     }
 
     /// A per-PC or per-game setting changed in the interface: written to `hosts.json`, which the
@@ -1400,6 +1483,56 @@ impl<'a> App<'a> {
             } => self.pads.rumble(self.sdl, controller, low, high),
             Event::ConnectionPoor(poor) => self.overlay.poor = poor,
             Event::Toast(text) => self.toast(text),
+            Event::Power(crate::power::Answer::Power { uuid, ask, name, action, confirmed, result }) => {
+                let Some(id) = self.id_of(&uuid) else {
+                    return;
+                };
+                if let Some(at) = result.as_ref().ok().and_then(|step| step.handed()) {
+                    self.handed.insert(ask, at);
+                }
+                match action {
+                    None => self.launcher.sleep_answered(id, ask, &name, confirmed, result.map(|s| s.sleep())),
+                    Some(action) => self.launcher.pc_power_answered(
+                        id,
+                        ask,
+                        &name,
+                        action,
+                        confirmed,
+                        result.map(|s| s.pc_power()),
+                    ),
+                }
+                if confirmed {
+                    // The PC goes away: read it again soon.
+                    self.hosts.refresh(&uuid);
+                }
+            }
+            Event::Power(crate::power::Answer::Update { uuid, name, result }) => {
+                if let Some(id) = self.id_of(&uuid) {
+                    let done = !matches!(
+                        result,
+                        Ok(nightjar_desktop_ui::hosts_model::UpdateStep::Started(_)
+                            | nightjar_desktop_ui::hosts_model::UpdateStep::Waiting(_))
+                    );
+                    self.launcher.update_answered(id, &name, result);
+                    if done {
+                        if let Some(host) = self.model.get_mut(id) {
+                            host.native.full_at = None;
+                        }
+                        self.hosts.refresh(&uuid);
+                        self.sync_model();
+                    }
+                }
+            }
+            Event::PairingAnswer { uuid, request, name, denied, result } => {
+                if let Some(id) = self.id_of(&uuid) {
+                    self.launcher.pairing_answered(id, &request, &name, denied, result);
+                    // The list of devices waiting is read again with the host's other news.
+                    if let Some(host) = self.model.get_mut(id) {
+                        host.native.full_at = None;
+                    }
+                    self.sync_model();
+                }
+            }
             Event::Suspend(report) => {
                 if let Some(line) = self.overlay.suspend.answered(report) {
                     self.toast(line.to_owned());
