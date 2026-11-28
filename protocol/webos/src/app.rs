@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, vec2};
 use nightjar_core::hosts::manager::HostSnapshot;
+use nightjar_core::control::ClientMessage;
 use nightjar_core::session::Interrupt;
 use nightjar_desktop_config::config::{ClassicApps, Settings, Store};
 use nightjar_core::http::NativeLibrary;
@@ -69,6 +70,11 @@ pub enum Event {
     Bitrate(Result<u32, String>),
     /// The host's launch curtain state (control message 0x5548).
     Curtain(rubylight_protocol::launch_curtain::CurtainState),
+    /// Quick Suspend's state or refusal (0x554B).
+    Suspend(rubylight_protocol::quick_suspend::HostState),
+    /// Instant Replay's state, and a clip the PC saved (0x554A).
+    ReplayState(rubylight_protocol::stream_dvr::HostState),
+    ReplayClip(rubylight_protocol::stream_dvr::ClipResult),
 }
 
 /// A start in progress: what the launcher's connecting scene shows, and how to stop it.
@@ -117,6 +123,8 @@ struct Overlay {
     curtain: Option<nightjar_policy::launch_curtain::Curtain>,
     /// The host lifts its own curtain when told (`dismiss_launch_curtain`).
     curtain_native: bool,
+    suspend: crate::extras::QuickSuspend,
+    replay: crate::extras::InstantReplay,
 }
 
 impl Default for Overlay {
@@ -139,6 +147,8 @@ impl Default for Overlay {
             health_drops: 0,
             curtain: None,
             curtain_native: false,
+            suspend: crate::extras::QuickSuspend::default(),
+            replay: crate::extras::InstantReplay::default(),
         }
     }
 }
@@ -1037,6 +1047,26 @@ impl<'a> App<'a> {
                 let _ = self.store.save_settings(&self.launcher.settings);
             }
             Chosen::Tile("reconnect") => self.reconnect(),
+            Chosen::Tile(id) if crate::extras::QuickSuspend::is_tile(id) => {
+                let op = crate::extras::QuickSuspend::op_for(id);
+                let request = self.overlay.suspend.request(op);
+                self.send_control(ClientMessage::QuickSuspend(request));
+                self.close_menu();
+            }
+            Chosen::Tile("save_clip") => {
+                let request = self.overlay.replay.request(rubylight_protocol::stream_dvr::Op::SaveClip);
+                self.send_control(ClientMessage::StreamDvr(request));
+                self.toast("Saving the last moments as a clip on the PC…".to_owned());
+            }
+            Chosen::Tile("record") => {
+                let op = if self.overlay.replay.recording() {
+                    rubylight_protocol::stream_dvr::Op::StopRecord
+                } else {
+                    rubylight_protocol::stream_dvr::Op::StartRecord
+                };
+                let request = self.overlay.replay.request(op);
+                self.send_control(ClientMessage::StreamDvr(request));
+            }
             Chosen::Tile("controller_mouse") => {
                 let on = !self.pads.mouse_active();
                 if let Some(running) = &self.running {
@@ -1319,6 +1349,20 @@ impl<'a> App<'a> {
                     curtain_native,
                     ..Overlay::default()
                 };
+                self.overlay.suspend.offered = running
+                    .media
+                    .offers(rubylight_protocol::quick_suspend::QUICK_SUSPEND_MESSAGE_TYPE);
+                self.overlay.replay.offered = running
+                    .media
+                    .offers(rubylight_protocol::stream_dvr::DVR_STATE_MESSAGE_TYPE);
+                if self.overlay.suspend.offered {
+                    let request = self.overlay.suspend.request(rubylight_protocol::quick_suspend::Op::QueryState);
+                    let _ = running.session.send(ClientMessage::QuickSuspend(request));
+                }
+                if self.overlay.replay.offered {
+                    let request = self.overlay.replay.request(rubylight_protocol::stream_dvr::Op::QueryState);
+                    let _ = running.session.send(ClientMessage::StreamDvr(request));
+                }
                 let mut curtain = nightjar_policy::launch_curtain::Curtain::new(Instant::now());
                 if curtain.offered(curtain_offered).is_none() {
                     logf!("launch curtain: down until the game is in front");
@@ -1350,6 +1394,16 @@ impl<'a> App<'a> {
                 high,
             } => self.pads.rumble(self.sdl, controller, low, high),
             Event::ConnectionPoor(poor) => self.overlay.poor = poor,
+            Event::Suspend(report) => {
+                if let Some(line) = self.overlay.suspend.answered(report) {
+                    self.toast(line.to_owned());
+                }
+            }
+            Event::ReplayState(report) => self.overlay.replay.state(report),
+            Event::ReplayClip(clip) => {
+                let line = self.overlay.replay.clip(&clip);
+                self.toast(line);
+            }
             Event::Curtain(state) => {
                 if let Some(c) = self.overlay.curtain.as_mut() {
                     c.heard(Instant::now(), state);
@@ -1604,12 +1658,16 @@ impl<'a> App<'a> {
             usb: false,
             controller_settings: false,
             guests: false,
-            suspend: None,
-            dvr: None,
+            suspend: self.overlay.suspend.tile(),
+            dvr: self.overlay.replay.offer(),
             exits: vec![HostExit::QuitApp],
         };
         let shortcuts = self.store.shortcuts();
-        let dock = stream_menu::dock(&available, shortcuts.data.len(), &Default::default(), &Gates::default());
+        let gates = Gates {
+            stream_dvr: available.dvr.is_some(),
+            ..Gates::default()
+        };
+        let dock = stream_menu::dock(&available, shortcuts.data.len(), &Default::default(), &gates);
         let page = self.overlay.page;
         let focus_first = std::mem::take(&mut self.overlay.focus_first);
         let heading = match page {
@@ -1878,6 +1936,16 @@ impl<'a> App<'a> {
                 let _ = q.send_keyboard(0x8000 | code, false, held, 0);
             }
         });
+    }
+
+    /// A control message to the PC, with a line on screen when it could not go.
+    fn send_control(&mut self, message: ClientMessage) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        if let Err(e) = running.session.send(message) {
+            self.toast(format!("The PC could not be asked: {e}"));
+        }
     }
 
     fn run_command(&mut self, index: usize) {

@@ -105,6 +105,15 @@ impl Listener for EventListener {
             ControlEvent::LaunchCurtain(state) => {
                 let _ = self.events.send(Event::Curtain(state));
             }
+            ControlEvent::QuickSuspend(report) => {
+                let _ = self.events.send(Event::Suspend(report));
+            }
+            ControlEvent::StreamDvrState(report) => {
+                let _ = self.events.send(Event::ReplayState(report));
+            }
+            ControlEvent::StreamDvrClip(clip) => {
+                let _ = self.events.send(Event::ReplayClip(clip));
+            }
             ControlEvent::ConnectionStatus(status) => {
                 let _ = self.events.send(Event::ConnectionPoor(status == ConnectionStatus::Poor));
             }

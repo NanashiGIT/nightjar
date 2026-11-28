@@ -3,6 +3,7 @@
 //! `nightjar-core` engine. The TV's SDL2 gives the window and input, NDL DirectMedia decodes.
 
 mod app;
+mod extras;
 mod gfx;
 mod hosts;
 mod input;
