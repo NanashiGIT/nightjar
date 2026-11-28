@@ -9,10 +9,10 @@ Nightjar runs as a native app on LG TVs with webOS 5 or later, including webOS 2
 The TV app shows Nightjar's own interface, the one the desktop app draws: Home with your games and their covers, the PCs, a page for every game, Settings and the same dialogs. It runs on the TV's engine, with the TV's hardware decoder (LG's NDL DirectMedia, the path moonlight-tv uses).
 
 - **PCs:** found on your network, or added by address. Pairing shows a PIN to type into the host's web page; for Sunshine that is `https://<pc>:47990`, then **PIN**. Wake-on-LAN, rename, unpair and remove work as on the desktop.
-- **Games:** covers from the PC, start, resume and quit, with each PC's and each game's own settings.
+- **Games:** every paired PC that is online lists its games on Home, with covers; Home keeps them while the PC is off. Start, resume and quit them, with each PC's and each game's own settings.
 - **Settings:** the shared Nightjar settings. On the TV a stream follows Resolution, Frame rate, Bitrate, Video codec (Automatic, H.264, HEVC or AV1), HDR, Audio (surround plays as 5.1 where the TV's output takes it), Play audio on the PC, Optimise game settings, the statistics overlay and Interface size. Settings that only the desktop app uses (its windows, decoders, upscaling, mouse and keyboard handling, microphone, network tuning, updates and Debug) are hidden on the TV.
 - **Input:** the remote (arrows, OK, BACK, the coloured keys for options), the Magic Remote's pointer, game controllers and USB keyboards.
-- **During a stream:** **BACK** on the remote, or **Start + Back + LB + RB** on a controller, opens the Control Center. It offers back to game, statistics, reconnect, disconnect (the game keeps running) and quit game.
+- **During a stream:** **BACK** on the remote, or **Start + Back + LB + RB** on a controller, opens the Control Center. It offers back to game, statistics, keyboard shortcuts for the PC, reconnect, disconnect (the game keeps running) and quit game, plus a bitrate slider where the PC changes its bitrate mid-stream and the PC's own commands where it offers them (Apollo, Vibepollo).
 - **The TV's own settings:** the remote's settings key opens them at any time, also over a running game. On webOS 26 this also leaves a controller's View button to webOS, which may open LG's Gaming Portal.
 
 ## Install with webOS Dev Manager

@@ -12,16 +12,21 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, vec2};
 use nightjar_core::hosts::manager::HostSnapshot;
 use nightjar_core::session::Interrupt;
-use nightjar_desktop_config::config::{Settings, Store};
+use nightjar_desktop_config::config::{ClassicApps, Settings, Store};
 use nightjar_desktop_ui::hosts_model::{Apps, Art, Host as UiHost, Hosts as UiHosts, Reach};
 use nightjar_desktop_ui::input_source::InputSource;
 use nightjar_desktop_ui::pads_view::PadsView;
 use nightjar_desktop_ui::session_page::HostExit;
 use nightjar_desktop_ui::stream_menu::{self, Chosen, Leave};
 use nightjar_desktop_ui::ui::control_center as center;
+use nightjar_desktop_ui::glyphs::Icon;
+use nightjar_desktop_ui::menu_style;
+use nightjar_desktop_ui::stream_overlay_widgets::bitrate_slider;
+use nightjar_desktop_ui::ui::control_center_cards as cards;
 use nightjar_desktop_ui::ui::stream_hud;
 use nightjar_desktop_ui::ui::{Command, ConnectingView, Dialog, Launcher, Screen, View};
-use nightjar_policy::control_center::{Gates, Surface};
+use nightjar_policy::control_center::{Gates, Module, Surface};
+use nightjar_policy::stream_menu::Cell;
 use nightjar_policy::hosts::HostReachState;
 use nightjar_policy::http::{App as HostApp, ServerInfo};
 
@@ -54,6 +59,8 @@ pub enum Event {
     StreamEnded { message: String },
     Rumble { controller: u16, low: u16, high: u16 },
     ConnectionPoor(bool),
+    /// The PC's answer to a bitrate change: the rate it now streams at.
+    Bitrate(Result<u32, String>),
 }
 
 /// A start in progress: what the launcher's connecting scene shows, and how to stop it.
@@ -68,6 +75,11 @@ struct Connecting {
 enum MenuPage {
     Grid,
     Confirm(HostExit),
+    /// The saved key shortcuts, to send one to the PC.
+    Shortcuts,
+    /// The commands the PC offers, and one asked about before it runs.
+    Commands,
+    ConfirmCommand(usize),
 }
 
 struct Overlay {
@@ -80,6 +92,11 @@ struct Overlay {
     stats: Vec<(String, String)>,
     sample: Option<(Instant, u64, u64)>,
     poor: bool,
+    /// The bitrate the Picture card's slider shows, and a change on its way to the PC.
+    bitrate_kbps: u32,
+    bitrate_busy: bool,
+    /// A sent shortcut's keys, let go of shortly after (with their modifier mask).
+    shortcut_held: Option<(Vec<u16>, Instant)>,
 }
 
 impl Default for Overlay {
@@ -93,6 +110,9 @@ impl Default for Overlay {
             stats: Vec::new(),
             sample: None,
             poor: false,
+            bitrate_kbps: 0,
+            bitrate_busy: false,
+            shortcut_held: None,
         }
     }
 }
@@ -231,7 +251,10 @@ impl<'a> App<'a> {
             };
             keep.push(id);
             if self.model.get(id).is_none() {
-                self.model.list.push(UiHost::new(id, record.clone()));
+                let mut host = UiHost::new(id, record.clone());
+                // The games Home showed last time, until the PC answers.
+                host.set_classic_apps(self.store.classic_apps(&uuid));
+                self.model.list.push(host);
             }
             let Some(host) = self.model.get_mut(id) else {
                 continue;
@@ -248,8 +271,24 @@ impl<'a> App<'a> {
                 }
                 host.error = snapshot.unreachable.clone();
             }
+            host.sync_classic();
         }
         self.model.list.retain(|h| keep.contains(&h.id));
+        // A paired PC that is online lists its games for Home at once, as on the desktop.
+        let due: Vec<u64> = self
+            .model
+            .list
+            .iter()
+            .filter(|h| {
+                h.reach == Reach::Online
+                    && h.record.server_certificate.is_some()
+                    && matches!(h.apps, Apps::NotLoaded)
+            })
+            .map(|h| h.id)
+            .collect();
+        for id in due {
+            self.load_apps(id);
+        }
         self.dirty = true;
     }
 
@@ -877,6 +916,14 @@ impl<'a> App<'a> {
                 let _ = self.store.save_settings(&self.launcher.settings);
             }
             Chosen::Tile("reconnect") => self.reconnect(),
+            Chosen::Tile("shortcuts") => {
+                self.overlay.page = MenuPage::Shortcuts;
+                self.overlay.focus_first = true;
+            }
+            Chosen::Tile("server_commands") => {
+                self.overlay.page = MenuPage::Commands;
+                self.overlay.focus_first = true;
+            }
             Chosen::Tile("disconnect") => self.end_stream(false, None),
             Chosen::Tile("picture") => {
                 self.toast("Picture: the TV’s settings key opens its picture settings.".to_owned())
@@ -938,6 +985,14 @@ impl<'a> App<'a> {
         if self.running.is_some() && self.launcher.settings.overlay {
             self.update_stats();
         }
+        if self
+            .overlay
+            .shortcut_held
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(80))
+        {
+            self.release_shortcut();
+        }
     }
 
     fn on_event(&mut self, event: Event) {
@@ -963,9 +1018,19 @@ impl<'a> App<'a> {
                     && let Some(host) = self.model.get_mut(id)
                 {
                     match result {
-                        Ok((apps, info)) => {
-                            host.apps = Apps::Loaded(Arc::new(apps));
+                        Ok((mut apps, info)) => {
+                            apps.sort_by_key(|a| a.host_index.unwrap_or(u32::MAX));
                             host.info = Some(info);
+                            // Home's games for a PC without the native library, kept for when it is off.
+                            if host.record.server_certificate.is_some() {
+                                let classic = ClassicApps::of(&apps);
+                                if host.set_classic_apps(Some(classic.clone()))
+                                    && let Err(e) = self.store.save_classic_apps(&uuid, &classic)
+                                {
+                                    logf!("saving the games of {uuid} failed: {e}");
+                                }
+                            }
+                            host.apps = Apps::Loaded(Arc::new(apps));
                         }
                         Err(e) => host.apps = Apps::Failed(e),
                     }
@@ -1044,8 +1109,11 @@ impl<'a> App<'a> {
                 let pads = &mut self.pads;
                 running.session.input(|q| pads.announce_all(q));
                 self.running_launch = Some(connecting.launch);
+                self.overlay = Overlay {
+                    bitrate_kbps: running.bitrate_kbps,
+                    ..Overlay::default()
+                };
                 self.running = Some(*running);
-                self.overlay = Overlay::default();
                 let hint = if self.pads.count() == 0 {
                     "BACK on the remote opens the Control Center."
                 } else {
@@ -1071,6 +1139,19 @@ impl<'a> App<'a> {
                 high,
             } => self.pads.rumble(self.sdl, controller, low, high),
             Event::ConnectionPoor(poor) => self.overlay.poor = poor,
+            Event::Bitrate(result) => {
+                self.overlay.bitrate_busy = false;
+                match result {
+                    Ok(kbps) => {
+                        self.overlay.bitrate_kbps = kbps;
+                        if let Some(running) = self.running.as_mut() {
+                            running.bitrate_kbps = kbps;
+                        }
+                        self.toast(format!("Bitrate {} Mbps", kbps / 1000));
+                    }
+                    Err(e) => self.toast(format!("The PC kept its bitrate: {e}")),
+                }
+            }
         }
     }
 
@@ -1191,6 +1272,8 @@ impl<'a> App<'a> {
         };
         let title = running.app_name.clone();
         let line = format!("{}×{} · {} fps · {}", running.width, running.height, running.fps, running.codec);
+        let runtime_bitrate = running.runtime_bitrate;
+        let commands: Vec<String> = running.server_commands.clone();
         if self.launcher.settings.overlay && !self.overlay.stats.is_empty() {
             stream_hud::stats(
                 ctx,
@@ -1213,12 +1296,12 @@ impl<'a> App<'a> {
         let available = stream_menu::Available {
             mouse: None,
             overlay: self.launcher.settings.overlay,
-            shortcuts: false,
+            shortcuts: true,
             microphone: None,
-            quality: false,
+            quality: runtime_bitrate,
             clipboard: false,
             image_clipboard: false,
-            commands: false,
+            commands: commands.iter().any(|c| !c.is_empty()),
             session: false,
             host_audio: false,
             controller_audio: false,
@@ -1236,6 +1319,8 @@ impl<'a> App<'a> {
         let heading = match page {
             MenuPage::Grid => title.clone(),
             MenuPage::Confirm(_) => "Quit the game?".to_owned(),
+            MenuPage::Shortcuts => "Keyboard shortcuts".to_owned(),
+            MenuPage::Commands | MenuPage::ConfirmCommand(_) => "PC commands".to_owned(),
         };
         let frame = center::Frame {
             title: &heading,
@@ -1244,9 +1329,11 @@ impl<'a> App<'a> {
             input: self.input_source,
             sub_page: page != MenuPage::Grid,
         };
-        let mut chosen = None;
-        let mut confirmed = None;
-        let mut leave = None;
+        let (mut chosen, mut confirmed, mut leave) = (None, None, None);
+        let (mut send, mut run, mut next) = (None, None, None);
+        let mut kbps = self.overlay.bitrate_kbps;
+        let slider_enabled = !self.overlay.bitrate_busy;
+        let mut slid = false;
         let shown = center::show(
             ctx,
             &mut self.overlay.center,
@@ -1255,9 +1342,49 @@ impl<'a> App<'a> {
             |ui, module| match page {
                 MenuPage::Grid => {
                     chosen = stream_menu::cards(ui, &dock, module, &shortcuts, None, focus_first);
+                    let slider = dock.page(module).is_some_and(|p| {
+                        p.cards.iter().any(|cell| {
+                            matches!(cell, Cell::Tile { id, .. } if *id == stream_menu::SLIDER)
+                        })
+                    });
+                    if slider && runtime_bitrate {
+                        ui.add_space(cards::GAP);
+                        cards::wide(ui, Icon::Gauge, "Quality", None, |ui| {
+                            slid = bitrate_slider(ui, &mut kbps, slider_enabled);
+                        });
+                    }
                 }
                 MenuPage::Confirm(exit) => {
                     confirmed = stream_menu::confirm(ui, exit, focus_first).map(|yes| (exit, yes));
+                }
+                MenuPage::Shortcuts => match stream_menu::shortcuts_page(ui, &shortcuts, focus_first) {
+                    Some(stream_menu::ShortcutChoice::Send(shortcut)) => send = Some(shortcut.keys.clone()),
+                    Some(_) => next = Some(MenuPage::Shortcuts),
+                    None => {}
+                },
+                MenuPage::Commands => {
+                    for (index, name) in commands.iter().enumerate() {
+                        if !name.is_empty() && menu_style::action(ui, Icon::Terminal, name, None).clicked() {
+                            next = Some(MenuPage::ConfirmCommand(index));
+                        }
+                    }
+                }
+                MenuPage::ConfirmCommand(index) => {
+                    let name = commands.get(index).cloned().unwrap_or_default();
+                    menu_style::text_block(ui, &format!("Run ‘{name}’ on the PC?"));
+                    ui.horizontal(|ui| {
+                        let yes = menu_style::button(ui, "Run command");
+                        let no = menu_style::button(ui, "Cancel");
+                        if focus_first {
+                            no.request_focus();
+                        }
+                        if yes.clicked() {
+                            run = Some(index);
+                        }
+                        if no.clicked() {
+                            next = Some(MenuPage::Commands);
+                        }
+                    });
                 }
             },
             |ui| {
@@ -1266,10 +1393,16 @@ impl<'a> App<'a> {
                 }
             },
         );
+        self.overlay.bitrate_kbps = kbps;
+        if slid {
+            self.set_bitrate(kbps);
+        }
         if shown.scrim_clicked {
             self.close_menu();
         }
-        if let Some(chosen) = chosen {
+        if let Some(Chosen::Tile("bitrate")) = chosen {
+            self.overlay.center.select(ctx, Module::Picture);
+        } else if let Some(chosen) = chosen {
             self.menu_chosen(chosen);
         }
         if let Some((exit, yes)) = confirmed {
@@ -1278,6 +1411,87 @@ impl<'a> App<'a> {
         if let Some(leave) = leave {
             self.menu_leave(leave);
         }
+        if let Some(keys) = send {
+            self.close_menu();
+            self.send_shortcut(&keys);
+        }
+        if let Some(index) = run {
+            self.run_command(index);
+            self.overlay.page = MenuPage::Commands;
+        }
+        if let Some(page) = next {
+            self.overlay.page = page;
+            self.overlay.focus_first = true;
+        }
+    }
+
+    /// Asks the PC for another bitrate mid-stream; its answer comes back as `Event::Bitrate`.
+    fn set_bitrate(&mut self, kbps: u32) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        self.overlay.bitrate_busy = true;
+        let client = running.client.detached();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = client.set_bitrate(kbps).map_err(|e| e.to_string());
+            let _ = tx.send(Event::Bitrate(result));
+        });
+    }
+
+    /// Presses a saved shortcut's keys on the PC; they are let go of a moment later (`pump`).
+    fn send_shortcut(&mut self, names: &[String]) {
+        let Some(codes) = names
+            .iter()
+            .map(|name| nightjar_policy::shortcuts::key_code(name))
+            .collect::<Option<Vec<u16>>>()
+        else {
+            self.toast("This shortcut has a key the TV cannot send.".to_owned());
+            return;
+        };
+        let mut codes = codes;
+        // Modifiers first, as a hand presses them.
+        codes.sort_by_key(|code| key_modifier(*code) == 0);
+        let mut held = 0u8;
+        self.with_input(|q| {
+            for code in &codes {
+                held |= key_modifier(*code);
+                let _ = q.send_keyboard(0x8000 | code, true, held, 0);
+            }
+        });
+        self.overlay.shortcut_held = Some((codes, Instant::now()));
+    }
+
+    fn release_shortcut(&mut self) {
+        let Some((codes, _)) = self.overlay.shortcut_held.take() else {
+            return;
+        };
+        self.with_input(|q| {
+            let mut held = codes.iter().fold(0, |m, c| m | key_modifier(*c));
+            for code in codes.iter().rev() {
+                held &= !key_modifier(*code);
+                let _ = q.send_keyboard(0x8000 | code, false, held, 0);
+            }
+        });
+    }
+
+    fn run_command(&mut self, index: usize) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let payload = if running.one_byte_commands {
+            vec![index as u8]
+        } else {
+            vec![index as u8, 0, 0, 0]
+        };
+        let sent = running
+            .session
+            .send(nightjar_core::control::ClientMessage::ServerCommand(payload));
+        let name = running.server_commands.get(index).cloned().unwrap_or_default();
+        self.toast(match sent {
+            Ok(()) => format!("Sent ‘{name}’ to the PC."),
+            Err(e) => format!("Could not send the command: {e}"),
+        });
     }
 
     pub fn shutdown(&mut self) {
@@ -1291,5 +1505,17 @@ impl<'a> App<'a> {
         self.pads.close_all(self.sdl);
         let _ = self.store.save_settings(&self.launcher.settings);
         self.hosts.shutdown();
+    }
+}
+
+/// The modifier mask a Windows virtual key holds down (`modifier::*`), 0 for any other key.
+fn key_modifier(code: u16) -> u8 {
+    use nightjar_core::input::packets::modifier;
+    match code {
+        0x10 | 0xA0 | 0xA1 => modifier::SHIFT,
+        0x11 | 0xA2 | 0xA3 => modifier::CTRL,
+        0x12 | 0xA4 | 0xA5 => modifier::ALT,
+        0x5B | 0x5C => modifier::META,
+        _ => 0,
     }
 }

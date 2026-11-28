@@ -41,6 +41,15 @@ pub struct Running {
     pub fps: u32,
     pub codec: &'static str,
     pub media: Arc<MediaShared>,
+    /// The PC's HTTP client for requests during the stream (bitrate).
+    pub client: HostClient,
+    /// The PC changes the bitrate during a stream (`Feature::RuntimeBitrate`).
+    pub runtime_bitrate: bool,
+    pub bitrate_kbps: u32,
+    /// The commands the PC offers to run (`Feature::ServerCommands`), and whether it takes their
+    /// index as one byte (Rubylight) or four.
+    pub server_commands: Vec<String>,
+    pub one_byte_commands: bool,
 }
 
 struct AlwaysConfirm;
@@ -349,9 +358,17 @@ fn connect(
         }
     })?;
     let codec = shared.codec_name();
-    if info.capabilities.has(Feature::NativeApi) {
-        logf!("host offers the native API");
-    }
+    let server_commands = if info.capabilities.has(Feature::ServerCommands) {
+        info.server_commands.clone()
+    } else {
+        Vec::new()
+    };
+    let runtime_bitrate = info.capabilities.has(Feature::RuntimeBitrate);
+    let one_byte_commands = info.capabilities.family() == nightjar_core::http::Family::Rubylight;
+    logf!(
+        "stream extras: runtime bitrate {runtime_bitrate}, {} PC commands",
+        server_commands.len()
+    );
     Ok(Running {
         session,
         uuid: request.uuid,
@@ -361,6 +378,11 @@ fn connect(
         fps,
         codec,
         media: shared,
+        client,
+        runtime_bitrate,
+        bitrate_kbps: settings.bitrate_kbps,
+        server_commands,
+        one_byte_commands,
     })
 }
 
