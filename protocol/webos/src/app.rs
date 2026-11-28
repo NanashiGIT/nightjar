@@ -169,6 +169,10 @@ impl<'a> App<'a> {
         let mut launcher = Launcher::new(settings, store.profiles(), store.shortcuts(), TV_DISPLAY);
         // Settings leaves out what only the desktop app does with a stream.
         launcher.tv = true;
+        // Every webOS TV that runs Nightjar shows HDR10: HDR's Auto turns it on, as on an HDR
+        // monitor.
+        launcher.hdr_display = true;
+        launcher.hdr_display_probe = Some(|| true);
         egui.options_mut(|o| o.zoom_with_keyboard = false);
         let waker: nightjar_desktop_config::hosts_types::Waker = Arc::new(|| {});
         let mut app = Self {
@@ -718,6 +722,7 @@ impl<'a> App<'a> {
             }
             Command::SaveHostSettings(_)
             | Command::SaveAppSettings(_)
+            | Command::ResetKeptSettings
             | Command::SetQuitOnLeave { .. }
             | Command::PinAddress { .. }
             | Command::WakeAddresses { .. } => {
@@ -753,6 +758,22 @@ impl<'a> App<'a> {
     /// engine's host manager then reads again.
     fn apply_record_command(&mut self, command: Command) {
         match command {
+            // What the PC's or the game's settings page edited, into its record, as the desktop does.
+            Command::SaveHostSettings(host) => {
+                let overrides = &self.launcher.edit_overrides;
+                if let Some(h) = self.model.get_mut(host) {
+                    h.record.settings = (!overrides.is_empty()).then(|| overrides.clone());
+                }
+            }
+            Command::SaveAppSettings(host) => {
+                if let (Some(h), Some(app)) = (self.model.get_mut(host), self.launcher.editing_app.as_ref()) {
+                    h.record
+                        .save_app_settings(&app.uuid, app.id, self.launcher.edit_overrides.clone());
+                }
+            }
+            Command::ResetKeptSettings => {
+                self.model.list.iter_mut().for_each(|h| h.record.clear_own_settings());
+            }
             Command::SetQuitOnLeave { host, uuid, id, enabled } => {
                 if let Some(h) = self.model.get_mut(host) {
                     h.record.set_quit_on_leave(&uuid, id, enabled);
