@@ -70,6 +70,8 @@ pub enum Event {
     Bitrate(Result<u32, String>),
     /// The host's launch curtain state (control message 0x5548).
     Curtain(rubylight_protocol::launch_curtain::CurtainState),
+    /// A line to show from a worker.
+    Toast(String),
     /// Quick Suspend's state or refusal (0x554B).
     Suspend(rubylight_protocol::quick_suspend::HostState),
     /// Instant Replay's state, and a clip the PC saved (0x554A).
@@ -1125,8 +1127,11 @@ impl<'a> App<'a> {
             return;
         }
         match exit {
-            HostExit::End => self.end_stream(false, None),
-            HostExit::CloseGame | HostExit::QuitApp => self.end_stream(true, None),
+            HostExit::End => self.session_action(rubylight_native_api::session::ActionId::End),
+            HostExit::CloseGame => {
+                self.session_action(rubylight_native_api::session::ActionId::CloseGame)
+            }
+            HostExit::QuitApp => self.end_stream(true, None),
         }
     }
 
@@ -1394,6 +1399,7 @@ impl<'a> App<'a> {
                 high,
             } => self.pads.rumble(self.sdl, controller, low, high),
             Event::ConnectionPoor(poor) => self.overlay.poor = poor,
+            Event::Toast(text) => self.toast(text),
             Event::Suspend(report) => {
                 if let Some(line) = self.overlay.suspend.answered(report) {
                     self.toast(line.to_owned());
@@ -1660,7 +1666,7 @@ impl<'a> App<'a> {
             guests: false,
             suspend: self.overlay.suspend.tile(),
             dvr: self.overlay.replay.offer(),
-            exits: vec![HostExit::QuitApp],
+            exits: self.exits(),
         };
         let shortcuts = self.store.shortcuts();
         let gates = Gates {
@@ -1936,6 +1942,44 @@ impl<'a> App<'a> {
                 let _ = q.send_keyboard(0x8000 | code, false, held, 0);
             }
         });
+    }
+
+    /// The ways out that end the PC's session or game: a native host's End session and Close
+    /// game as its session allows them (`session_page::actions`), else the classic Quit game.
+    fn exits(&self) -> Vec<HostExit> {
+        let host = self.running_launch.and_then(|(id, ..)| self.model.get(id));
+        match host {
+            Some(h) if h.native_api() => {
+                let hints = h.native.session_hints();
+                let exits: Vec<HostExit> = nightjar_desktop_ui::session_page::actions(
+                    hints.launch,
+                    hints.host_control,
+                    h.native.session.as_ref(),
+                )
+                .into_iter()
+                .filter(|entry| entry.blocked.is_none())
+                .map(|entry| entry.exit)
+                .collect();
+                if exits.is_empty() { vec![HostExit::QuitApp] } else { exits }
+            }
+            _ => vec![HostExit::QuitApp],
+        }
+    }
+
+    /// A native session action (End session, Close game) on a worker, the stream ending after it.
+    fn session_action(&mut self, action: rubylight_native_api::session::ActionId) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let client = running.client.detached();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = client.session_action(action) {
+                logf!("session action {action:?}: {e}");
+                let _ = tx.send(Event::Toast(format!("The PC refused: {e}")));
+            }
+        });
+        self.end_stream(false, None);
     }
 
     /// A control message to the PC, with a line on screen when it could not go.
