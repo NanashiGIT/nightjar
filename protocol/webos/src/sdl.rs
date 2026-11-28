@@ -127,6 +127,7 @@ impl Event {
             scancode: self.i32_at(16),
             keycode: self.i32_at(20),
             modifiers: u16::from_ne_bytes([self.bytes[24], self.bytes[25]]),
+            repeat: self.bytes[13] != 0,
         }
     }
 
@@ -177,6 +178,8 @@ pub struct Key {
     pub scancode: i32,
     pub keycode: i32,
     pub modifiers: u16,
+    /// A key held down, repeating.
+    pub repeat: bool,
 }
 
 pub const KMOD_SHIFT: u16 = 0x0003;

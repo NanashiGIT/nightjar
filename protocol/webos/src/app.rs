@@ -3,7 +3,7 @@
 //! paints it.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ pub enum Event {
     Added { result: Result<String, String> },
     Paired { uuid: String, result: Result<(), String> },
     Apps { uuid: String, result: Result<(Vec<HostApp>, ServerInfo), String> },
+    Cover { uuid: String, app_id: i32, image: egui::ColorImage },
     Quit { uuid: String, result: Result<(), String> },
     Woke { result: Result<(), String> },
     Stage(String),
@@ -103,7 +104,10 @@ const KEYS: [&str; 14] = [
 ];
 const KEY_COLUMNS: usize = 3;
 const PC_COLUMNS: usize = 4;
-const APP_COLUMNS: usize = 4;
+/// Game covers stand upright, six to a row.
+const APP_COLUMNS: usize = 6;
+const PC_TILE_RATIO: f32 = 0.66;
+const COVER_RATIO: f32 = 4.0 / 3.0;
 const SETTING_ROWS: usize = 7;
 
 struct StatsSample {
@@ -145,8 +149,9 @@ pub struct App<'a> {
     window: (i32, i32),
     /// Input events logged so far (the first ones show how the remote's keys arrive).
     events_logged: u32,
-    /// The last few input events, shown on screen while the remote is being diagnosed.
-    trace: VecDeque<String>,
+    /// The game covers loaded so far, by PC and app id.
+    covers: HashMap<(String, i32), egui::TextureHandle>,
+    egui: egui::Context,
     /// What the last frame drew where, for the Magic Remote's pointer (canvas coordinates).
     hits: RefCell<Vec<(Rect, Hit)>>,
     pub quit: bool,
@@ -155,7 +160,7 @@ pub struct App<'a> {
 }
 
 impl<'a> App<'a> {
-    pub fn new(sdl: &'a Sdl, multichannel: bool) -> Result<Self, String> {
+    pub fn new(sdl: &'a Sdl, multichannel: bool, egui: egui::Context) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let hosts = Hosts::open(tx.clone())?;
         let mut settings = Settings::load();
@@ -195,7 +200,8 @@ impl<'a> App<'a> {
             pairing_uuid: None,
             window: (1920, 1080),
             events_logged: 0,
-            trace: VecDeque::new(),
+            covers: HashMap::new(),
+            egui,
             hits: RefCell::new(Vec::new()),
             quit: false,
             dirty: true,
@@ -219,17 +225,12 @@ impl<'a> App<'a> {
 
     // ---------------------------------------------------------------- SDL input
 
-    /// Records an input event: on screen (the last three) and in the log (the first 300).
+    /// Records an input event in the log (the first 300), to see how the TV delivers its keys.
     fn trace(&mut self, text: String) {
         if self.events_logged < 300 {
             self.events_logged += 1;
             logf!("input: {text}");
         }
-        self.trace.push_back(text);
-        while self.trace.len() > 3 {
-            self.trace.pop_front();
-        }
-        self.dirty = true;
     }
 
     fn trace_event(&mut self, e: &SdlEvent) {
@@ -420,7 +421,8 @@ impl<'a> App<'a> {
     fn key(&mut self, down: bool, key: sdl::Key) {
         if self.streaming_input() {
             if input::is_back_key(&key) || input::is_exit_key(&key) {
-                if down {
+                // A held Back repeats; only its first press opens the menu.
+                if down && !key.repeat {
                     self.open_stream_menu();
                 }
                 return;
@@ -433,7 +435,8 @@ impl<'a> App<'a> {
             }
             return;
         }
-        if !down {
+        // Held arrows repeat to move on; a held Back must not close what its first press opened.
+        if !down || (key.repeat && (input::is_back_key(&key) || input::is_exit_key(&key))) {
             return;
         }
         if self.screen == Screen::AddPc && self.dialog.is_none() {
@@ -995,9 +998,24 @@ impl<'a> App<'a> {
                             .unwrap_or(self.app_focus)
                             .min(self.apps.len().saturating_sub(1));
                         self.apps_state = AppsState::Ready;
+                        let have: HashSet<i32> = self
+                            .covers
+                            .keys()
+                            .filter(|(pc, _)| *pc == uuid)
+                            .map(|(_, id)| *id)
+                            .collect();
+                        self.hosts.load_covers(&uuid, self.apps.clone(), have);
                     }
                     Err(e) => self.apps_state = AppsState::Failed(e),
                 }
+            }
+            Event::Cover { uuid, app_id, image } => {
+                let texture = self.egui.load_texture(
+                    format!("cover-{uuid}-{app_id}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.covers.insert((uuid, app_id), texture);
             }
             Event::Quit { uuid, result } => {
                 if let Err(e) = result {
@@ -1170,6 +1188,7 @@ impl<'a> App<'a> {
                         subtitle: pc.address.clone(),
                         icon: Icon::Pc,
                         badge: ui::online_badge(pc.online, pc.paired),
+                        image: None,
                     })
                     .collect();
                 tiles.push(Tile {
@@ -1177,14 +1196,16 @@ impl<'a> App<'a> {
                     subtitle: "By address".into(),
                     icon: Icon::Add,
                     badge: None,
+                    image: None,
                 });
                 tiles.push(Tile {
                     title: "Settings".into(),
                     subtitle: "Picture and sound".into(),
                     icon: Icon::Settings,
                     badge: None,
+                    image: None,
                 });
-                hits.extend(items(ui::tile_grid(p, content, &tiles, self.pc_focus, PC_COLUMNS, time)));
+                hits.extend(items(ui::tile_grid(p, content, &tiles, self.pc_focus, PC_COLUMNS, PC_TILE_RATIO, time)));
                 if self.pcs.is_empty() {
                     ui::centered_note(
                         p,
@@ -1222,12 +1243,29 @@ impl<'a> App<'a> {
                                 subtitle: String::new(),
                                 icon: Icon::Game,
                                 badge: (a.id == self.running_game).then(ui::running_badge),
+                                image: self
+                                    .covers
+                                    .get(&(self.apps_uuid.clone(), a.id))
+                                    .map(|t| (t.id(), t.size_vec2())),
                             })
                             .collect();
+                        // Two rows of upright covers fit between the title and the hints.
+                        let shelf = Rect::from_min_max(
+                            pos2(96.0, 196.0),
+                            pos2(screen.right() - 96.0, screen.bottom() - 116.0),
+                        );
                         if tiles.is_empty() {
                             ui::centered_note(p, content, "This PC lists no games.");
                         } else {
-                            hits.extend(items(ui::tile_grid(p, content, &tiles, self.app_focus, APP_COLUMNS, time)));
+                            hits.extend(items(ui::tile_grid(
+                                p,
+                                shelf,
+                                &tiles,
+                                self.app_focus,
+                                APP_COLUMNS,
+                                COVER_RATIO,
+                                time,
+                            )));
                         }
                     }
                 }
@@ -1289,10 +1327,6 @@ impl<'a> App<'a> {
                 },
             );
             hits.extend(buttons.into_iter().map(|(i, r)| (r, Hit::Button(i))));
-        }
-        if self.screen != Screen::Streaming {
-            let lines: Vec<String> = self.trace.iter().cloned().collect();
-            ui::input_trace(p, screen, &lines);
         }
         if let Some((text, _)) = &self.toast {
             ui::toast(p, screen, text);

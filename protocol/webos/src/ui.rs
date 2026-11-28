@@ -113,6 +113,8 @@ pub struct Tile {
     pub icon: Icon,
     /// A small status dot and word: (text, colour).
     pub badge: Option<(String, Color32)>,
+    /// A cover drawn over the whole tile, with its pixel size.
+    pub image: Option<(egui::TextureId, egui::Vec2)>,
 }
 
 pub fn online_badge(online: Option<bool>, paired: bool) -> Option<(String, Color32)> {
@@ -170,20 +172,33 @@ fn draw_icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32, t
     }
 }
 
-/// A grid of tiles inside `area`, scrolled so the focused one is visible. Returns each visible
-/// tile's index and area, for the pointer.
+/// The part of an image that fills a tile of `tile` size without stretching (centre crop).
+fn cover_uv(image: egui::Vec2, tile: egui::Vec2) -> Rect {
+    let (ia, ta) = (image.y / image.x.max(1.0), tile.y / tile.x.max(1.0));
+    if ia > ta {
+        let v = ta / ia;
+        Rect::from_min_max(pos2(0.0, (1.0 - v) / 2.0), pos2(1.0, (1.0 + v) / 2.0))
+    } else {
+        let u = ia / ta;
+        Rect::from_min_max(pos2((1.0 - u) / 2.0, 0.0), pos2((1.0 + u) / 2.0, 1.0))
+    }
+}
+
+/// A grid of tiles `height_ratio` times as tall as they are wide inside `area`, scrolled so the
+/// focused one is visible. Returns each visible tile's index and area, for the pointer.
 pub fn tile_grid(
     p: &Painter,
     area: Rect,
     tiles: &[Tile],
     focus: usize,
     columns: usize,
+    height_ratio: f32,
     time: f64,
 ) -> Vec<(usize, Rect)> {
     let mut hits = Vec::new();
-    let gap = 36.0;
+    let gap = if height_ratio > 1.0 { 28.0 } else { 36.0 };
     let w = (area.width() - gap * (columns as f32 - 1.0)) / columns as f32;
-    let h = w * 0.66;
+    let h = w * height_ratio;
     let rows_visible = (((area.height() + gap) / (h + gap)).floor() as usize).max(1);
     let focus_row = focus / columns;
     let first_row = focus_row.saturating_sub(rows_visible - 1);
@@ -203,37 +218,62 @@ pub fn tile_grid(
         if focused {
             rect = rect.expand(10.0);
         }
-        let fill = if focused { SURFACE_HIGH } else { SURFACE };
-        p.rect_filled(rect, CornerRadius::same(22), fill);
+        let radius = CornerRadius::same(18);
+        if let Some((texture, size)) = tile.image {
+            p.add(
+                egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
+                    .with_texture(texture, cover_uv(size, rect.size())),
+            );
+            // The title on a dark band along the bottom, readable over any cover.
+            let title = p.layout(tile.title.clone(), bold(24.0), TEXT, rect.width() - 28.0);
+            let band_h = title.size().y + 28.0;
+            let band = Rect::from_min_max(pos2(rect.left(), rect.bottom() - band_h), rect.max);
+            p.rect_filled(
+                band,
+                CornerRadius { nw: 0, ne: 0, sw: 18, se: 18 },
+                Color32::from_black_alpha(if focused { 200 } else { 160 }),
+            );
+            p.galley(band.min + vec2(14.0, 14.0), title, TEXT);
+            if let Some((text, color)) = &tile.badge {
+                let pill_text = p.layout_no_wrap(text.clone(), font(20.0), *color);
+                let pill = Rect::from_min_size(
+                    rect.min + vec2(12.0, 12.0),
+                    pill_text.size() + vec2(40.0, 12.0),
+                );
+                p.rect_filled(pill, CornerRadius::same(14), Color32::from_black_alpha(190));
+                p.circle_filled(pos2(pill.left() + 15.0, pill.center().y), 5.0, *color);
+                p.galley(pill.min + vec2(28.0, 6.0), pill_text, *color);
+            }
+        } else {
+            p.rect_filled(rect, radius, if focused { SURFACE_HIGH } else { SURFACE });
+            let icon_color = if focused { MOON } else { TEXT_DIM };
+            let landscape = height_ratio <= 1.0;
+            let icon_size = if landscape { rect.height() * 0.34 } else { rect.width() * 0.4 };
+            draw_icon(
+                p,
+                tile.icon,
+                pos2(rect.center().x, rect.top() + rect.height() * if landscape { 0.36 } else { 0.38 }),
+                icon_size,
+                icon_color,
+                &tile.title,
+            );
+            let size = if landscape { 30.0 } else { 26.0 };
+            let title = p.layout(tile.title.clone(), bold(size), TEXT, rect.width() - 32.0);
+            let title_pos = pos2(rect.center().x - title.size().x / 2.0, rect.top() + rect.height() * 0.62);
+            p.galley(title_pos, title, TEXT);
+            let mut line_y = rect.bottom() - 34.0;
+            if let Some((text, color)) = &tile.badge {
+                let r = p.text(pos2(rect.center().x + 10.0, line_y), Align2::CENTER_CENTER, text, font(22.0), *color);
+                p.circle_filled(pos2(r.left() - 14.0, line_y), 6.0, *color);
+                line_y -= 30.0;
+            }
+            if !tile.subtitle.is_empty() && tile.badge.is_none() {
+                p.text(pos2(rect.center().x, line_y), Align2::CENTER_CENTER, &tile.subtitle, font(22.0), TEXT_DIM);
+            }
+        }
         if focused {
             let pulse = 0.75 + 0.25 * ((time * 3.0).sin() as f32 * 0.5 + 0.5);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(22),
-                Stroke::new(5.0, MOON.gamma_multiply(pulse)),
-                StrokeKind::Outside,
-            );
-        }
-        let icon_color = if focused { MOON } else { TEXT_DIM };
-        draw_icon(
-            p,
-            tile.icon,
-            pos2(rect.center().x, rect.top() + rect.height() * 0.36),
-            rect.height() * 0.34,
-            icon_color,
-            &tile.title,
-        );
-        let title = p.layout(tile.title.clone(), bold(30.0), TEXT, rect.width() - 40.0);
-        let title_pos = pos2(rect.center().x - title.size().x / 2.0, rect.top() + rect.height() * 0.62);
-        p.galley(title_pos, title, TEXT);
-        let mut line_y = rect.bottom() - 34.0;
-        if let Some((text, color)) = &tile.badge {
-            let r = p.text(pos2(rect.center().x + 10.0, line_y), Align2::CENTER_CENTER, text, font(22.0), *color);
-            p.circle_filled(pos2(r.left() - 14.0, line_y), 6.0, *color);
-            line_y -= 30.0;
-        }
-        if !tile.subtitle.is_empty() && tile.badge.is_none() {
-            p.text(pos2(rect.center().x, line_y), Align2::CENTER_CENTER, &tile.subtitle, font(22.0), TEXT_DIM);
+            p.rect_stroke(rect, radius, Stroke::new(5.0, MOON.gamma_multiply(pulse)), StrokeKind::Outside);
         }
     }
     hits
@@ -285,21 +325,49 @@ pub struct DialogView<'a> {
     pub big: Option<&'a str>,
 }
 
-/// Draws a dialog; returns each button's index and area.
+/// Draws a dialog; returns each button's index and area. It grows wide enough for its buttons
+/// (up to the screen less a margin) and wraps them onto more rows when they still don't fit.
 pub fn dialog(p: &Painter, screen: Rect, d: &DialogView<'_>) -> Vec<(usize, Rect)> {
+    const PAD: f32 = 48.0;
+    const BUTTON_H: f32 = 64.0;
+    const GAP: f32 = 20.0;
     let mut hits = Vec::new();
     p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(170));
-    let width = 1000.0;
-    let body = p.layout(d.body.to_owned(), font(28.0), TEXT_DIM, width - 96.0);
+    let labels: Vec<_> = d
+        .buttons
+        .iter()
+        .map(|label| p.layout_no_wrap((*label).to_owned(), bold(28.0), TEXT))
+        .collect();
+    let widths: Vec<f32> = labels.iter().map(|g| g.size().x + 64.0).collect();
+    let one_row = widths.iter().sum::<f32>() + GAP * widths.len().saturating_sub(1) as f32;
+    let width = (one_row + 2.0 * PAD).clamp(1000.0, screen.width() - 160.0);
+    let inner = width - 2.0 * PAD;
+    // Buttons in reading order, packed into rows that fit.
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut row_w = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        let needed = if rows.last().is_some_and(Vec::is_empty) { *w } else { row_w + GAP + w };
+        if needed > inner && !rows.last().is_some_and(Vec::is_empty) {
+            rows.push(vec![i]);
+            row_w = *w;
+        } else {
+            if let Some(row) = rows.last_mut() {
+                row.push(i);
+            }
+            row_w = needed;
+        }
+    }
+    let body = p.layout(d.body.to_owned(), font(28.0), TEXT_DIM, inner);
     let big_h = if d.big.is_some() { 150.0 } else { 0.0 };
-    let height = 120.0 + body.size().y + big_h + 140.0;
+    let buttons_h = rows.len() as f32 * BUTTON_H + (rows.len() as f32 - 1.0) * GAP;
+    let height = 110.0 + body.size().y + big_h + 40.0 + buttons_h + PAD;
     let rect = Rect::from_center_size(screen.center(), vec2(width, height));
     p.rect_filled(rect, CornerRadius::same(28), SURFACE);
     p.rect_stroke(rect, CornerRadius::same(28), Stroke::new(1.5, OUTLINE), StrokeKind::Inside);
-    p.text(pos2(rect.left() + 48.0, rect.top() + 44.0), Align2::LEFT_TOP, d.title, bold(40.0), TEXT);
+    p.text(pos2(rect.left() + PAD, rect.top() + 44.0), Align2::LEFT_TOP, d.title, bold(40.0), TEXT);
     let body_top = rect.top() + 110.0;
     let body_h = body.size().y;
-    p.galley(pos2(rect.left() + 48.0, body_top), body, TEXT_DIM);
+    p.galley(pos2(rect.left() + PAD, body_top), body, TEXT_DIM);
     if let Some(big) = d.big {
         p.text(
             pos2(rect.center().x, body_top + body_h + big_h / 2.0),
@@ -309,17 +377,19 @@ pub fn dialog(p: &Painter, screen: Rect, d: &DialogView<'_>) -> Vec<(usize, Rect
             MOON,
         );
     }
-    let mut x = rect.right() - 48.0;
-    let y = rect.bottom() - 64.0;
-    for (i, label) in d.buttons.iter().enumerate().rev() {
-        let galley = p.layout_no_wrap((*label).to_owned(), font(28.0), TEXT);
-        let bw = galley.size().x + 64.0;
-        let b = Rect::from_min_max(pos2(x - bw, y - 32.0), pos2(x, y + 32.0));
-        hits.push((i, b));
-        let focused = i == d.focus;
-        p.rect_filled(b, CornerRadius::same(32), if focused { MOON } else { SURFACE_HIGH });
-        p.text(b.center(), Align2::CENTER_CENTER, *label, bold(28.0), if focused { ON_MOON } else { TEXT });
-        x = b.left() - 20.0;
+    let mut y = rect.bottom() - PAD - buttons_h;
+    for row in &rows {
+        let row_w: f32 = row.iter().map(|i| widths[*i]).sum::<f32>() + GAP * (row.len() as f32 - 1.0);
+        let mut x = rect.right() - PAD - row_w;
+        for &i in row {
+            let b = Rect::from_min_size(pos2(x, y), vec2(widths[i], BUTTON_H));
+            hits.push((i, b));
+            let focused = i == d.focus;
+            p.rect_filled(b, CornerRadius::same(32), if focused { MOON } else { SURFACE_HIGH });
+            p.text(b.center(), Align2::CENTER_CENTER, d.buttons[i], bold(28.0), if focused { ON_MOON } else { TEXT });
+            x = b.right() + GAP;
+        }
+        y += BUTTON_H + GAP;
     }
     hits
 }
@@ -398,22 +468,6 @@ pub fn poor_connection(p: &Painter, screen: Rect) {
     p.rect_filled(rect, CornerRadius::same(28), Color32::from_black_alpha(170));
     p.circle_filled(pos2(rect.left() + 32.0, rect.center().y), 8.0, OFFLINE);
     p.text(pos2(rect.left() + 54.0, rect.center().y), Align2::LEFT_CENTER, "Poor connection", font(24.0), TEXT);
-}
-
-/// The last input events, top right: what the TV actually delivers, while the remote's keys
-/// are being diagnosed.
-pub fn input_trace(p: &Painter, screen: Rect, lines: &[String]) {
-    if lines.is_empty() {
-        return;
-    }
-    let text = format!("Input: {}", lines.join("  |  "));
-    let galley = p.layout(text, FontId::monospace(18.0), TEXT, 1100.0);
-    let rect = Rect::from_min_size(
-        pos2(screen.right() - galley.size().x - 56.0, 24.0),
-        galley.size() + vec2(32.0, 16.0),
-    );
-    p.rect_filled(rect, CornerRadius::same(10), Color32::from_black_alpha(190));
-    p.galley(rect.min + vec2(16.0, 8.0), galley, TEXT);
 }
 
 /// A quiet line along the bottom right, e.g. where the log is kept.

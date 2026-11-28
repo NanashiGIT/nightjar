@@ -8,7 +8,7 @@ Nightjar runs as a native app on LG TVs with webOS 5 or later, including webOS 2
 
 - **Finds PCs** on your network, or adds one by IP address with the remote's number keys.
 - **Pairs** with a PIN that you type into the host's web page. For Sunshine that is `https://<pc>:47990`, then **PIN**.
-- **Lists the PC's games** and starts or resumes them. It asks before closing a game that is already running.
+- **Lists the PC's games** with their covers, and starts or resumes them. It asks before closing a game that is already running.
 - **Streams** H.264 or HEVC up to 4K at 120 fps, with HDR10 and stereo or 5.1 sound.
   - The TV's own hardware decoder plays the stream through LG's NDL DirectMedia. This is the same path moonlight-tv uses.
 - **Takes input** from game controllers (up to 16, with rumble), USB keyboards, and the Magic Remote's pointer as a mouse.
@@ -54,7 +54,7 @@ Nightjar writes `nightjar.log` (and `nightjar.log.1` from the run before) to its
 
 - **Usual location:** `/media/developer/temp/nightjar/`. Open it in Dev Manager's **Files**. This folder is kept across restarts and reinstalls.
 - **Fallback:** if the TV doesn't let the app write there, the log goes to the next writable folder. The log's first lines list the folders it couldn't use.
-- **What the log shows:** the first key presses (to diagnose remote keys), each stream's start, and any decoder errors.
+- **What the log shows:** the first input events (to diagnose remote keys), each stream's start, and any decoder errors. Covers are cached in its `covers/` folder.
 
 - **The app closes right after it starts (webOS 24 and later):** a firmware update can leave Developer Mode's jail without its settings. Turn Developer Mode off, restart the TV and turn it on again.
 - **It worked before a webOS update and now hangs:** reinstall the `.ipk`.

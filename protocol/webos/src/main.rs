@@ -90,7 +90,7 @@ fn run() -> i32 {
             return 1;
         }
     };
-    let mut app = match app::App::new(&sdl, multichannel) {
+    let mut app = match app::App::new(&sdl, multichannel, gfx.egui.clone()) {
         Ok(app) => app,
         Err(e) => {
             logf!("the PC list could not open: {e}");

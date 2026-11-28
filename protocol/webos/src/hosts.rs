@@ -274,6 +274,67 @@ impl Hosts {
         });
     }
 
+    /// Fetches the covers of `apps` that `have` lacks, one at a time, from the cache in the data
+    /// folder or from the PC; each arrives as `Event::Cover`. A cover is cached shrunk to tile size
+    /// under its app's art version, and a PC's placeholder (no cover of its own) as an empty file.
+    pub fn load_covers(&self, uuid: &str, apps: Vec<App>, have: HashSet<i32>) {
+        let events = self.events.clone();
+        let uuid = uuid.to_owned();
+        let client = self.client(&uuid);
+        let dir = crate::paths::data_dir().join("covers").join(safe_name(&uuid));
+        std::thread::Builder::new()
+            .name("covers".into())
+            .spawn(move || {
+                let _ = std::fs::create_dir_all(&dir);
+                for app in apps.into_iter().filter(|a| a.id > 0 && !have.contains(&a.id)) {
+                    let file = dir.join(format!("{}-{}.png", app.id, safe_name(&app.art_version)));
+                    let cover = match std::fs::read(&file) {
+                        // An empty file: the PC has no cover of its own for this app.
+                        Ok(cached) if cached.is_empty() => continue,
+                        Ok(cached) => image::load_from_memory(&cached).ok().map(|i| i.to_rgba8()),
+                        Err(_) => {
+                            let Ok(client) = client.as_ref() else {
+                                return;
+                            };
+                            let bytes = match client.box_art(app.id) {
+                                Ok(bytes) => bytes,
+                                Err(e) => {
+                                    logf!("cover of {}: {e}", app.name);
+                                    continue;
+                                }
+                            };
+                            if nightjar_core::http::is_placeholder_box_art(&bytes) {
+                                let _ = std::fs::write(&file, b"");
+                                continue;
+                            }
+                            let thumb = thumbnail(&bytes);
+                            if let Some(thumb) = &thumb
+                                && let Err(e) = thumb.save_with_format(&file, image::ImageFormat::Png)
+                            {
+                                logf!("cover of {} not cached: {e}", app.name);
+                            }
+                            thumb
+                        }
+                    };
+                    let Some(cover) = cover else {
+                        logf!("cover of {} could not be decoded", app.name);
+                        continue;
+                    };
+                    let size = [cover.width() as usize, cover.height() as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, cover.as_raw());
+                    let sent = events.send(Event::Cover {
+                        uuid: uuid.clone(),
+                        app_id: app.id,
+                        image,
+                    });
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok();
+    }
+
     pub fn quit_app(&self, uuid: &str) {
         let events = self.events.clone();
         let uuid = uuid.to_owned();
@@ -361,6 +422,18 @@ fn add_in_background(
         }
         let _ = events.send(Event::HostsChanged);
     });
+}
+
+/// A cover from the PC (PNG or JPEG) at a little over the size a tile draws it.
+fn thumbnail(bytes: &[u8]) -> Option<image::RgbaImage> {
+    Some(image::load_from_memory(bytes).ok()?.thumbnail(360, 480).to_rgba8())
+}
+
+/// A file name from a PC's id or an art version.
+fn safe_name(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect()
 }
 
 /// "192.168.1.5:48989" → (address, port); IPv6 literals keep their colons.

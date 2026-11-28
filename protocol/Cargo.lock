@@ -1639,6 +1639,7 @@ dependencies = [
  "egui",
  "egui_glow",
  "glow",
+ "image",
  "libc",
  "libloading",
  "mdns-sd",
