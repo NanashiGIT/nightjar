@@ -45,8 +45,10 @@ impl Default for Settings {
 
 pub const HEIGHTS: [u32; 4] = [720, 1080, 1440, 2160];
 pub const RATES: [u32; 3] = [30, 60, 120];
-pub const BITRATES_KBPS: [u32; 12] = [
+/// The bitrates to choose from, up to 300 Mbps; 0 is Automatic.
+pub const BITRATES_KBPS: [u32; 15] = [
     0, 5_000, 10_000, 15_000, 20_000, 30_000, 40_000, 50_000, 60_000, 80_000, 100_000, 150_000,
+    200_000, 250_000, 300_000,
 ];
 
 impl Settings {
