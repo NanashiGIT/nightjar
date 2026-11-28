@@ -26,6 +26,9 @@ pub struct MediaShared {
     hdr_active: AtomicBool,
     need_idr: AtomicBool,
     pub frames: AtomicU64,
+    /// The control messages the host announced for this stream (launch curtain, Quick Suspend,
+    /// Instant Replay …).
+    pub control_messages: Mutex<Vec<u16>>,
     pub video_errors: AtomicU64,
     pub audio_errors: AtomicU64,
 }
@@ -40,6 +43,7 @@ impl MediaShared {
             hdr_active: AtomicBool::new(false),
             need_idr: AtomicBool::new(false),
             frames: AtomicU64::new(0),
+            control_messages: Mutex::new(Vec::new()),
             video_errors: AtomicU64::new(0),
             audio_errors: AtomicU64::new(0),
         })
@@ -56,6 +60,13 @@ impl MediaShared {
 
     pub fn codec_name(&self) -> &'static str {
         *self.codec.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn offers(&self, message: u16) -> bool {
+        self.control_messages
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&message)
     }
 
     pub fn hdr_active(&self) -> bool {

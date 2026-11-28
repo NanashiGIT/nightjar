@@ -67,6 +67,8 @@ pub enum Event {
     ConnectionPoor(bool),
     /// The PC's answer to a bitrate change: the rate it now streams at.
     Bitrate(Result<u32, String>),
+    /// The host's launch curtain state (control message 0x5548).
+    Curtain(rubylight_protocol::launch_curtain::CurtainState),
 }
 
 /// A start in progress: what the launcher's connecting scene shows, and how to stop it.
@@ -111,6 +113,10 @@ struct Overlay {
     /// The bitrate before the Doctor's step down, for its Undo.
     doctor_undo_kbps: Option<u32>,
     health_drops: u64,
+    /// The launch curtain while it is down: the PC's desktop stays hidden until the game is in front.
+    curtain: Option<nightjar_policy::launch_curtain::Curtain>,
+    /// The host lifts its own curtain when told (`dismiss_launch_curtain`).
+    curtain_native: bool,
 }
 
 impl Default for Overlay {
@@ -131,6 +137,8 @@ impl Default for Overlay {
             started: Instant::now(),
             doctor_undo_kbps: None,
             health_drops: 0,
+            curtain: None,
+            curtain_native: false,
         }
     }
 }
@@ -236,9 +244,40 @@ impl<'a> App<'a> {
         self.running.is_some()
     }
 
-    /// Input goes to the game: a stream with its Control Center closed.
+    /// Input goes to the game: a stream with its Control Center closed and no launch curtain.
     fn streaming_input(&self) -> bool {
-        self.running.is_some() && !self.overlay.open
+        self.running.is_some() && !self.overlay.open && !self.curtain_down()
+    }
+
+    fn curtain_down(&self) -> bool {
+        self.overlay.curtain.as_ref().is_some_and(|c| c.down())
+    }
+
+    /// The curtain's Show PC screen: it lifts here, and a host that lifts its own is told.
+    fn curtain_show_screen(&mut self) {
+        let tell = self.overlay.curtain_native;
+        let Some(c) = self.overlay.curtain.as_mut() else {
+            return;
+        };
+        let tell = tell && c.host_dismissible();
+        if c.dismiss().is_none() {
+            return;
+        }
+        if tell && let Some(running) = &self.running {
+            let client = running.client.detached();
+            std::thread::spawn(move || {
+                if let Err(e) = client.dismiss_launch_curtain() {
+                    logf!("launch curtain: the PC did not take Show PC screen: {e}");
+                }
+            });
+        }
+        self.dirty = true;
+    }
+
+    /// The curtain's Cancel: the start ends, the game keeps what the PC made of it.
+    fn curtain_cancel(&mut self) {
+        self.overlay.curtain = None;
+        self.end_stream(false, None);
     }
 
     fn uuid_of(&self, id: u64) -> Option<String> {
@@ -519,7 +558,15 @@ impl<'a> App<'a> {
                 let down = e.kind() == sdl::CONTROLLERBUTTONDOWN;
                 let which = e.controller_which();
                 let button = e.controller_button();
-                if self.streaming_input() {
+                if self.running.is_some() && !self.overlay.open && self.curtain_down() {
+                    if down {
+                        match button {
+                            sdl::pad::A => self.curtain_show_screen(),
+                            sdl::pad::B | sdl::pad::BACK => self.curtain_cancel(),
+                            _ => {}
+                        }
+                    }
+                } else if self.streaming_input() {
                     let mut menu = false;
                     if let Some(running) = &self.running {
                         let pads = &mut self.pads;
@@ -562,6 +609,16 @@ impl<'a> App<'a> {
     }
 
     fn key(&mut self, down: bool, key: sdl::Key) {
+        if self.running.is_some() && !self.overlay.open && self.curtain_down() {
+            if down && !key.repeat {
+                match input::nav_for_key(&key) {
+                    Some(Nav::Back) => self.curtain_cancel(),
+                    Some(Nav::Ok) => self.curtain_show_screen(),
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self.streaming_input() {
             if input::is_back_key(&key) || input::is_exit_key(&key) {
                 // A held Back repeats; only its first press opens the Control Center.
@@ -1062,6 +1119,7 @@ impl<'a> App<'a> {
         if self.running.is_some() {
             self.update_stats();
         }
+        self.follow_curtain();
         if self.streaming_input()
             && self.pads.mouse_active()
             && let Some(running) = &self.running
@@ -1236,6 +1294,19 @@ impl<'a> App<'a> {
                     return;
                 };
                 logf!("stream started: {} ({})", running.app_name, running.codec);
+                let curtain_offered = running
+                    .media
+                    .offers(rubylight_protocol::launch_curtain::LAUNCH_CURTAIN_STATE_MESSAGE_TYPE);
+                let curtain_native = self
+                    .model
+                    .get(connecting.launch.0)
+                    .and_then(|h| h.native.capabilities.as_ref())
+                    .is_some_and(|c| {
+                        c.capabilities
+                            .features
+                            .iter()
+                            .any(|f| f == nightjar_core::http::native_api::feature::LAUNCH_CURTAIN)
+                    });
                 let pads = &mut self.pads;
                 running.session.input(|q| {
                     // Every stream starts with the controllers playing, not as a mouse.
@@ -1245,8 +1316,14 @@ impl<'a> App<'a> {
                 self.running_launch = Some(connecting.launch);
                 self.overlay = Overlay {
                     bitrate_kbps: running.bitrate_kbps,
+                    curtain_native,
                     ..Overlay::default()
                 };
+                let mut curtain = nightjar_policy::launch_curtain::Curtain::new(Instant::now());
+                if curtain.offered(curtain_offered).is_none() {
+                    logf!("launch curtain: down until the game is in front");
+                    self.overlay.curtain = Some(curtain);
+                }
                 self.running = Some(*running);
                 let hint = if self.pads.count() == 0 {
                     "BACK on the remote opens the Control Center."
@@ -1273,6 +1350,11 @@ impl<'a> App<'a> {
                 high,
             } => self.pads.rumble(self.sdl, controller, low, high),
             Event::ConnectionPoor(poor) => self.overlay.poor = poor,
+            Event::Curtain(state) => {
+                if let Some(c) = self.overlay.curtain.as_mut() {
+                    c.heard(Instant::now(), state);
+                }
+            }
             Event::Bitrate(result) => {
                 self.overlay.bitrate_busy = false;
                 match result {
@@ -1287,6 +1369,32 @@ impl<'a> App<'a> {
                 }
             }
         }
+    }
+
+    /// The curtain lifts once the host says the game is in front, the picture came and its
+    /// watch ran out, saying why where the game is not (yet) there.
+    fn follow_curtain(&mut self) {
+        let (Some(running), Some(c)) = (&self.running, self.overlay.curtain.as_mut()) else {
+            return;
+        };
+        let now = Instant::now();
+        if running.media.frames.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            c.picture(now);
+        }
+        c.tick(now);
+        let Some(lift) = c.lifted().cloned() else {
+            return;
+        };
+        self.overlay.curtain = None;
+        logf!("launch curtain: lifted, {lift:?}");
+        if let Some(words) = lift.notice() {
+            let text = match lift.reason() {
+                Some(reason) => format!("{} {reason}", words.en),
+                None => words.en.to_owned(),
+            };
+            self.toast(text);
+        }
+        self.dirty = true;
     }
 
     fn update_stats(&mut self) {
@@ -1376,6 +1484,7 @@ impl<'a> App<'a> {
             return true;
         }
         let overlay = self.overlay.open
+            || self.curtain_down()
             || self.overlay.toast.is_some()
             || self.launcher.settings.overlay
             || self.overlay.poor;
@@ -1400,6 +1509,7 @@ impl<'a> App<'a> {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.points_per_pixel = 1.0 / ui.ctx().pixels_per_point().max(0.01);
         if self.streaming() {
+            self.draw_curtain(ui);
             self.draw_overlay(ui.ctx());
             return;
         }
@@ -1417,6 +1527,38 @@ impl<'a> App<'a> {
     pub fn after_frame(&mut self) {
         for command in std::mem::take(&mut self.commands) {
             self.command(command);
+        }
+    }
+
+    /// The launch curtain over the PC's desktop while the game starts.
+    fn draw_curtain(&mut self, ui: &mut egui::Ui) {
+        let (Some(running), Some(c)) = (&self.running, self.overlay.curtain.as_ref()) else {
+            return;
+        };
+        if !c.down() {
+            return;
+        }
+        let (host_id, app_id, _) = self.running_launch.unwrap_or_default();
+        let host = self.model.get(host_id);
+        let pc = host.map_or_else(String::new, |h| h.display_name().to_owned());
+        let view = c.view();
+        let pressed = nightjar_desktop_ui::ui::launch_curtain::show(
+            ui,
+            &nightjar_desktop_ui::ui::launch_curtain::Scene {
+                game: &running.app_name,
+                pc: &pc,
+                host_id,
+                app_id,
+                art: host.and_then(|h| h.art.get(&app_id)),
+                view: &view,
+                go_hint: &[],
+                cancel_hint: &[],
+            },
+        );
+        match pressed {
+            Some(nightjar_desktop_ui::ui::launch_curtain::Pressed::ShowScreen) => self.curtain_show_screen(),
+            Some(nightjar_desktop_ui::ui::launch_curtain::Pressed::Cancel) => self.curtain_cancel(),
+            None => {}
         }
     }
 

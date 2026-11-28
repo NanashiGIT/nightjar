@@ -71,6 +71,10 @@ impl Listener for EventListener {
         let _ = self.events.send(Event::Stage(stage_words(stage)));
     }
 
+    fn host_control_messages(&self, messages: &[u16]) {
+        *self.media.control_messages.lock().unwrap_or_else(|p| p.into_inner()) = messages.to_vec();
+    }
+
     fn stage_failed(&self, stage: Stage, error: i32) {
         logf!("stage {} failed: {error}", stage.name());
     }
@@ -97,6 +101,9 @@ impl Listener for EventListener {
             ControlEvent::HdrMode { enabled, metadata } => {
                 logf!("host HDR mode: {enabled}");
                 self.media.set_hdr(enabled, metadata);
+            }
+            ControlEvent::LaunchCurtain(state) => {
+                let _ = self.events.send(Event::Curtain(state));
             }
             ControlEvent::ConnectionStatus(status) => {
                 let _ = self.events.send(Event::ConnectionPoor(status == ConnectionStatus::Poor));
@@ -247,6 +254,8 @@ fn connect(
         play_local_audio: settings.play_audio_on_host,
         gamepad_mask: u32::from(request.gamepad_mask),
         persist_gamepads: false,
+        // A host that follows a game's start keeps its desktop behind the curtain until then.
+        launch_curtain: true,
         ..Default::default()
     };
     let target = LaunchTarget {
