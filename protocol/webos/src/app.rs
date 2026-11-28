@@ -80,6 +80,8 @@ enum MenuPage {
     /// The commands the PC offers, and one asked about before it runs.
     Commands,
     ConfirmCommand(usize),
+    /// The Stream Doctor's card: why the stream stutters, and what to do.
+    Doctor,
 }
 
 struct Overlay {
@@ -97,6 +99,12 @@ struct Overlay {
     bitrate_busy: bool,
     /// A sent shortcut's keys, let go of shortly after (with their modifier mask).
     shortcut_held: Option<(Vec<u16>, Instant)>,
+    /// What the stream measured once a second, for the Stream Doctor.
+    health: nightjar_policy::health::StreamHealth,
+    started: Instant,
+    /// The bitrate before the Doctor's step down, for its Undo.
+    doctor_undo_kbps: Option<u32>,
+    health_drops: u64,
 }
 
 impl Default for Overlay {
@@ -113,6 +121,10 @@ impl Default for Overlay {
             bitrate_kbps: 0,
             bitrate_busy: false,
             shortcut_held: None,
+            health: nightjar_policy::health::StreamHealth::default(),
+            started: Instant::now(),
+            doctor_undo_kbps: None,
+            health_drops: 0,
         }
     }
 }
@@ -937,6 +949,19 @@ impl<'a> App<'a> {
                 let _ = self.store.save_settings(&self.launcher.settings);
             }
             Chosen::Tile("reconnect") => self.reconnect(),
+            Chosen::Tile("controller_mouse") => {
+                let on = !self.pads.mouse_active();
+                if let Some(running) = &self.running {
+                    let pads = &mut self.pads;
+                    running.session.input(|q| pads.set_mouse(q, on));
+                }
+                self.close_menu();
+                self.toast(if on {
+                    "Controller mouse on: the left stick moves, A clicks, B right-clicks, the right stick scrolls.".to_owned()
+                } else {
+                    "Controller mouse off.".to_owned()
+                });
+            }
             Chosen::Tile("shortcuts") => {
                 self.overlay.page = MenuPage::Shortcuts;
                 self.overlay.focus_first = true;
@@ -1003,8 +1028,16 @@ impl<'a> App<'a> {
             self.overlay.toast = None;
             self.dirty = true;
         }
-        if self.running.is_some() && self.launcher.settings.overlay {
+        if self.running.is_some() {
             self.update_stats();
+        }
+        if self.streaming_input()
+            && self.pads.mouse_active()
+            && let Some(running) = &self.running
+        {
+            let pads = &mut self.pads;
+            let now = Instant::now();
+            running.session.input(|q| pads.mouse_tick(q, now));
         }
         if self
             .overlay
@@ -1128,7 +1161,11 @@ impl<'a> App<'a> {
                 };
                 logf!("stream started: {} ({})", running.app_name, running.codec);
                 let pads = &mut self.pads;
-                running.session.input(|q| pads.announce_all(q));
+                running.session.input(|q| {
+                    // Every stream starts with the controllers playing, not as a mouse.
+                    pads.set_mouse(q, false);
+                    pads.announce_all(q);
+                });
                 self.running_launch = Some(connecting.launch);
                 self.overlay = Overlay {
                     bitrate_kbps: running.bitrate_kbps,
@@ -1202,6 +1239,26 @@ impl<'a> App<'a> {
             None => (0.0, 0.0),
         };
         self.overlay.sample = Some((now, received, decoded));
+        let drops = stats.video.frame_drops;
+        let frames = (rx_fps + 0.5) as u64;
+        let sample = nightjar_policy::stats::Stats {
+            now_ms: self.overlay.started.elapsed().as_millis() as u64,
+            recent_video: rx_fps > 0.5,
+            poor_connection: self.overlay.poor,
+            fps: running.fps,
+            loss_percent: Some(if frames > 0 {
+                (drops.saturating_sub(self.overlay.health_drops) as f32 * 100.0 / frames as f32).min(100.0)
+            } else {
+                0.0
+            }),
+            jitter_ms: stats.rtt.map(|(_, var)| var.as_secs_f32() * 1000.0),
+            queue_ms: Some(stats.decode_queue_len as f32 * 1000.0 / running.fps.max(1) as f32),
+            received_fps: Some(rx_fps as f32),
+            released_fps: Some(dec_fps as f32),
+            ..Default::default()
+        };
+        self.overlay.health_drops = drops;
+        self.overlay.health.add(&sample);
         let rtt = stats.rtt.map_or_else(
             || "–".to_owned(),
             |(rtt, var)| format!("{} ms ± {}", rtt.as_millis(), var.as_millis()),
@@ -1315,7 +1372,7 @@ impl<'a> App<'a> {
             return;
         }
         let available = stream_menu::Available {
-            mouse: None,
+            mouse: (self.pads.count() > 0).then(|| self.pads.mouse_active()),
             overlay: self.launcher.settings.overlay,
             shortcuts: true,
             microphone: None,
@@ -1342,7 +1399,43 @@ impl<'a> App<'a> {
             MenuPage::Confirm(_) => "Quit the game?".to_owned(),
             MenuPage::Shortcuts => "Keyboard shortcuts".to_owned(),
             MenuPage::Commands | MenuPage::ConfirmCommand(_) => "PC commands".to_owned(),
+            MenuPage::Doctor => "Stream Doctor".to_owned(),
         };
+        // The Doctor's verdict, from what this stream measured.
+        let (diagnosis, technical) = if page == MenuPage::Doctor {
+            let report = self.overlay.health.report(self.overlay.started.elapsed().as_millis() as u64);
+            let facts = nightjar_policy::doctor_v2::StreamFacts {
+                width: running.width,
+                height: running.height,
+                fps: running.fps,
+                hdr: running.media.hdr_active(),
+                ten_bit: false,
+                pyrowave: false,
+                packed_from_memory: false,
+                screen_width: crate::settings::TV_DISPLAY.width,
+                screen_height: crate::settings::TV_DISPLAY.height,
+            };
+            let device = nightjar_policy::doctor_v2::DeviceFacts {
+                platform: nightjar_policy::doctor_v2::Platform::Linux,
+                constrained: true,
+                metalfx: false,
+                upscaler: nightjar_policy::doctor_v2::ActiveUpscaler::Off,
+                receive_buffer: None,
+            };
+            let can = nightjar_policy::doctor_v2::Abilities {
+                bitrate: runtime_bitrate,
+                live_kbps: self.overlay.bitrate_kbps,
+                resize: false,
+            };
+            let diagnosis = nightjar_policy::doctor_v2::diagnose(&report, None, &facts, &device, &can);
+            let technical = self.overlay.stats.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
+            (Some(diagnosis), technical)
+        } else {
+            (None, String::new())
+        };
+        let doctor_busy = self.overlay.bitrate_busy;
+        let undo_bitrate = self.overlay.doctor_undo_kbps.is_some();
+        let mut doctor_action = None;
         let frame = center::Frame {
             title: &heading,
             line: &line,
@@ -1382,6 +1475,12 @@ impl<'a> App<'a> {
                         .page(module)
                         .map(|p| p.rows.iter().copied().filter(|id| matches!(*id, "picture" | "reconnect")).collect())
                         .unwrap_or_default();
+                    if module == Module::Picture {
+                        ui.add_space(cards::GAP);
+                        if menu_style::action(ui, Icon::Gauge, "Why did my stream stutter?", None).clicked() {
+                            next = Some(MenuPage::Doctor);
+                        }
+                    }
                     if !rows.is_empty() {
                         ui.add_space(cards::GAP);
                         menu_style::group(ui, |ui| {
@@ -1406,6 +1505,24 @@ impl<'a> App<'a> {
                 }
                 MenuPage::Confirm(exit) => {
                     confirmed = stream_menu::confirm(ui, exit, focus_first).map(|yes| (exit, yes));
+                }
+                MenuPage::Doctor => {
+                    if let Some(diagnosis) = &diagnosis {
+                        doctor_action = nightjar_desktop_ui::ui::doctor_card::show(
+                            ui,
+                            &nightjar_desktop_ui::ui::doctor_card::View {
+                                diagnosis,
+                                host: None,
+                                owner: true,
+                                upscaler: nightjar_policy::doctor_v2::ActiveUpscaler::Off,
+                                busy: doctor_busy,
+                                undo_bitrate,
+                                undo_resolution: false,
+                                replaced: false,
+                                technical: &technical,
+                            },
+                        );
+                    }
                 }
                 MenuPage::Shortcuts => match stream_menu::shortcuts_page(ui, &shortcuts, focus_first) {
                     Some(stream_menu::ShortcutChoice::Send(shortcut)) => send = Some(shortcut.keys.clone()),
@@ -1446,6 +1563,21 @@ impl<'a> App<'a> {
         self.overlay.bitrate_kbps = kbps;
         if slid {
             self.set_bitrate(kbps);
+        }
+        match doctor_action {
+            Some(nightjar_desktop_ui::ui::doctor_card::Action::Apply(
+                nightjar_policy::doctor_v2::Remedy::BitrateStepdown { target_kbps, .. },
+            )) => {
+                self.overlay.doctor_undo_kbps = Some(self.overlay.bitrate_kbps);
+                self.set_bitrate(target_kbps);
+            }
+            Some(nightjar_desktop_ui::ui::doctor_card::Action::UndoBitrate) => {
+                if let Some(kbps) = self.overlay.doctor_undo_kbps.take() {
+                    self.set_bitrate(kbps);
+                }
+            }
+            Some(_) => self.unavailable(),
+            None => {}
         }
         match row_chosen {
             Some("picture") => self.menu_chosen(Chosen::Tile("overlay")),

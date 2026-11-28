@@ -274,6 +274,19 @@ struct Pad {
 #[derive(Default)]
 pub struct Pads {
     pads: BTreeMap<i32, Pad>,
+    /// The Control Center's controller mouse: the controllers move and click the PC's pointer
+    /// instead of playing, as the desktop's does (A left click, B right click, the left stick
+    /// moves, the right stick and the D-pad scroll).
+    mouse: bool,
+    mouse_buttons: u32,
+    last_mouse_tick: Option<std::time::Instant>,
+}
+
+/// A stick's pointer motion per 50 ms tick, faster the further it leans (the desktop's curve).
+fn mouse_motion(stick: (i16, i16)) -> (i16, i16) {
+    let (x, y) = (f32::from(stick.0) * 4.0 / 32766.0, f32::from(stick.1) * 4.0 / 32766.0);
+    let speed = x * x + y * y;
+    ((x * speed) as i16, (y * speed) as i16)
 }
 
 fn flip(v: i16) -> i16 {
@@ -398,11 +411,93 @@ impl Pads {
         if down && pad.state.buttons & MENU_COMBO == MENU_COMBO {
             // Let go of everything on the PC before the menu takes the controller.
             pad.state = PadState::default();
-            send(queue, pad, mask);
+            if !self.mouse {
+                send(queue, pad, mask);
+            }
             return true;
+        }
+        if self.mouse {
+            for (flag, mouse) in [(button::A, mouse_button::LEFT), (button::B, mouse_button::RIGHT)] {
+                if bit == flag && (self.mouse_buttons & flag != 0) != down {
+                    let _ = queue.send_mouse_button(mouse, down);
+                    if down {
+                        self.mouse_buttons |= flag;
+                    } else {
+                        self.mouse_buttons &= !flag;
+                    }
+                }
+            }
+            if down {
+                match bit {
+                    b if b == button::UP => drop(queue.send_scroll(1)),
+                    b if b == button::DOWN => drop(queue.send_scroll(-1)),
+                    b if b == button::LEFT => drop(queue.send_hscroll(-1)),
+                    b if b == button::RIGHT => drop(queue.send_hscroll(1)),
+                    _ => {}
+                }
+            }
+            return false;
         }
         send(queue, pad, mask);
         false
+    }
+
+    pub fn mouse_active(&self) -> bool {
+        self.mouse
+    }
+
+    /// Turns the controller mouse on or off: the PC sees the controllers let go first, or the
+    /// mouse buttons let go before they play again.
+    pub fn set_mouse(&mut self, queue: &mut InputQueue, on: bool) {
+        if on == self.mouse {
+            return;
+        }
+        let mask = self.mask();
+        if on {
+            for pad in self.pads.values_mut() {
+                pad.state = PadState::default();
+                send(queue, pad, mask);
+            }
+        } else {
+            for (flag, mouse) in [(button::A, mouse_button::LEFT), (button::B, mouse_button::RIGHT)] {
+                if self.mouse_buttons & flag != 0 {
+                    let _ = queue.send_mouse_button(mouse, false);
+                }
+            }
+            for pad in self.pads.values_mut() {
+                pad.state = PadState::default();
+                send(queue, pad, mask);
+            }
+        }
+        self.mouse = on;
+        self.mouse_buttons = 0;
+        self.last_mouse_tick = None;
+    }
+
+    /// Every 50 ms while the controller mouse is on: the left stick moves the pointer, the right
+    /// one scrolls.
+    pub fn mouse_tick(&mut self, queue: &mut InputQueue, now: std::time::Instant) {
+        if !self.mouse
+            || self
+                .last_mouse_tick
+                .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(50))
+        {
+            return;
+        }
+        self.last_mouse_tick = Some(now);
+        for pad in self.pads.values() {
+            let (x, y) = mouse_motion(pad.state.left_stick);
+            if x != 0 || y != 0 {
+                let _ = queue.send_mouse_move(x, -y);
+            }
+            let (sx, sy) = mouse_motion(pad.state.right_stick);
+            if sx != 0 {
+                let _ = queue.send_high_res_hscroll(sx);
+            }
+            if sy != 0 {
+                let _ = queue.send_high_res_scroll(sy);
+            }
+        }
     }
 
     pub fn axis(&mut self, queue: &mut InputQueue, instance_id: i32, axis: u8, value: i16) {
@@ -420,7 +515,9 @@ impl Pads {
             pad::AXIS_TRIGGERRIGHT => pad.state.right_trigger = trigger(value),
             _ => return,
         }
-        send(queue, pad, mask);
+        if !self.mouse {
+            send(queue, pad, mask);
+        }
     }
 
     /// The left stick as menu navigation: a direction once when it is pushed past half way.
