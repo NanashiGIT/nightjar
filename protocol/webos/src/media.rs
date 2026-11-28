@@ -1,7 +1,7 @@
 //! The stream's decoder and audio output on the TV: video frames go to NDL as they are, Opus is
 //! decoded to PCM and fed to the same NDL load, so both play on one clock.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nightjar_core::control::HdrMetadata;
@@ -31,6 +31,10 @@ pub struct MediaShared {
     pub control_messages: Mutex<Vec<u16>>,
     pub video_errors: AtomicU64,
     pub audio_errors: AtomicU64,
+    /// NDL's render buffer after the last frame, and the most since the statistics last read it;
+    /// -1 while unknown.
+    render_now: AtomicI32,
+    render_max: AtomicI32,
 }
 
 impl MediaShared {
@@ -46,12 +50,22 @@ impl MediaShared {
             control_messages: Mutex::new(Vec::new()),
             video_errors: AtomicU64::new(0),
             audio_errors: AtomicU64::new(0),
+            render_now: AtomicI32::new(-1),
+            render_max: AtomicI32::new(-1),
         })
     }
 
     fn fail(&self, message: String) {
         logf!("media: {message}");
         *self.error.lock().unwrap_or_else(|p| p.into_inner()) = message;
+    }
+
+    /// The pictures waiting in the TV's render buffer: (after the last frame, the most since the
+    /// last call). None where NDL doesn't tell.
+    pub fn take_render_buffer(&self) -> Option<(i32, i32)> {
+        let now = self.render_now.load(Ordering::Relaxed);
+        let most = self.render_max.swap(now, Ordering::Relaxed);
+        (now >= 0).then_some((now, most.max(now)))
     }
 
     pub fn take_error(&self) -> String {
@@ -189,6 +203,10 @@ impl VideoDecoder for NdlVideo {
         match ndl.play_video(frame.data()) {
             Ok(()) => {
                 self.shared.frames.fetch_add(1, Ordering::Relaxed);
+                if let Some(length) = ndl.render_buffer() {
+                    self.shared.render_now.store(length, Ordering::Relaxed);
+                    self.shared.render_max.fetch_max(length, Ordering::Relaxed);
+                }
                 DecodeStatus::Ok
             }
             Err(e) => {
@@ -200,8 +218,11 @@ impl VideoDecoder for NdlVideo {
         }
     }
 
+    /// A lost frame is recovered with reference frame invalidation (HEVC and AV1, announced in
+    /// `stream.rs`), as Aurora does on the same decoder: the PC sends a frame from an older
+    /// reference instead of a full key frame, 4 to 8 times larger, that stalls the stream.
     fn recovers_with_rfi(&self) -> bool {
-        false
+        true
     }
 
     fn cleanup(&mut self) {

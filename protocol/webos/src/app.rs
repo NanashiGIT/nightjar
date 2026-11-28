@@ -132,6 +132,8 @@ struct Overlay {
     /// The bitrate before the Doctor's step down, for its Undo.
     doctor_undo_kbps: Option<u32>,
     health_drops: u64,
+    /// Seconds of statistics taken, for the log's line every 30 s.
+    stats_seconds: u64,
     /// The launch curtain while it is down: the PC's desktop stays hidden until the game is in front.
     curtain: Option<nightjar_policy::launch_curtain::Curtain>,
     /// The host lifts its own curtain when told (`dismiss_launch_curtain`).
@@ -162,6 +164,7 @@ impl Default for Overlay {
             started: Instant::now(),
             doctor_undo_kbps: None,
             health_drops: 0,
+            stats_seconds: 0,
             curtain: None,
             curtain_native: false,
             suspend: crate::extras::QuickSuspend::default(),
@@ -1851,6 +1854,20 @@ impl<'a> App<'a> {
         self.overlay.sample = Some((now, received, decoded));
         let drops = stats.video.frame_drops;
         let frames = (rx_fps + 0.5) as u64;
+        // Pictures waiting inside the TV (NDL's render buffer), beside the ones in Nightjar's queue.
+        let frame_ms = 1000.0 / running.fps.max(1) as f32;
+        let tv_buffer = running.media.take_render_buffer();
+        let waiting = stats.decode_queue_len as f32 + tv_buffer.map_or(0.0, |(_, most)| most as f32);
+        self.overlay.stats_seconds += 1;
+        if self.overlay.stats_seconds % 30 == 1 {
+            match tv_buffer {
+                Some((now, most)) => logf!(
+                    "video: TV render buffer {now} frames (most {most}), Nightjar queue {}, {rx_fps:.1} fps in, {dec_fps:.1} fps out",
+                    stats.decode_queue_len
+                ),
+                None => logf!("video: the TV does not report its render buffer"),
+            }
+        }
         let sample = nightjar_policy::stats::Stats {
             now_ms: self.overlay.started.elapsed().as_millis() as u64,
             recent_video: rx_fps > 0.5,
@@ -1862,7 +1879,7 @@ impl<'a> App<'a> {
                 0.0
             }),
             jitter_ms: stats.rtt.map(|(_, var)| var.as_secs_f32() * 1000.0),
-            queue_ms: Some(stats.decode_queue_len as f32 * 1000.0 / running.fps.max(1) as f32),
+            queue_ms: Some(waiting * frame_ms),
             received_fps: Some(rx_fps as f32),
             released_fps: Some(dec_fps as f32),
             ..Default::default()
@@ -1887,6 +1904,16 @@ impl<'a> App<'a> {
             ),
             ("Received".into(), format!("{rx_fps:.1} fps")),
             ("Decoded".into(), format!("{dec_fps:.1} fps")),
+            (
+                "TV buffer".into(),
+                match tv_buffer {
+                    Some((now, most)) => format!(
+                        "{now} frames · ≈ {:.0} ms (most {most})",
+                        now as f32 * frame_ms
+                    ),
+                    None => "–".to_owned(),
+                },
+            ),
             ("Round trip".into(), rtt),
             (
                 "Frames lost".into(),

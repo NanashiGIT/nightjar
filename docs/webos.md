@@ -60,4 +60,5 @@ Nightjar writes `nightjar.log` (and `nightjar.log.1` from the run before) to its
 - **No PCs appear:** add the PC by its address. Discovery needs mDNS, which some networks block.
 - **"No video arrived from the PC":** the PC's firewall must let the stream's UDP ports 47998–48010 through.
 - **The picture stutters or blocks up:** turn on **Statistics**, then lower Bitrate or Resolution. A wired connection helps most at 4K and 120 fps.
+- **The picture lags behind the controls:** **Statistics** shows **TV buffer**, the pictures waiting inside the TV's decoder, and the log writes it every 30 seconds. More than one or two frames, or a count that keeps rising, means the TV can't keep up: lower Resolution or Frame rate. The TV's TruMotion (OLED Motion) and noise reduction add delay of their own; the remote's settings key turns them off during a stream.
 - **Surround sound shows "Stereo only on this TV":** the TV's NDL output does not report multichannel PCM, so Nightjar asks the PC for stereo.

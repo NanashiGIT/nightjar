@@ -337,7 +337,10 @@ fn connect(
         encryption_flags: ENCFLG_AUDIO,
         remote_input_aes_key: ri_key,
         remote_input_aes_iv: iv,
-        video_capabilities: 0,
+        // HEVC and AV1 recover a lost frame with reference frame invalidation, not a key frame
+        // (as Aurora does on the same NDL decoder); H.264 keeps key frames, as on the desktop.
+        video_capabilities: CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
+            | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1,
         audio_capabilities: 0,
         ..Default::default()
     };
