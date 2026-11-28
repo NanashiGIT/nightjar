@@ -1355,6 +1355,8 @@ impl<'a> App<'a> {
         let mut kbps = self.overlay.bitrate_kbps;
         let slider_enabled = !self.overlay.bitrate_busy;
         let mut slid = false;
+        let overlay_on = self.launcher.settings.overlay;
+        let mut row_chosen: Option<&'static str> = None;
         let shown = center::show(
             ctx,
             &mut self.overlay.center,
@@ -1372,6 +1374,33 @@ impl<'a> App<'a> {
                         ui.add_space(cards::GAP);
                         cards::wide(ui, Icon::Gauge, "Quality", None, |ui| {
                             slid = bitrate_slider(ui, &mut kbps, slider_enabled);
+                        });
+                    }
+                    // The page's rows, as the desktop draws them (app/control_center/pages.rs), for
+                    // what a TV does: exporting statistics and Help are the desktop's.
+                    let rows: Vec<&'static str> = dock
+                        .page(module)
+                        .map(|p| p.rows.iter().copied().filter(|id| matches!(*id, "picture" | "reconnect")).collect())
+                        .unwrap_or_default();
+                    if !rows.is_empty() {
+                        ui.add_space(cards::GAP);
+                        menu_style::group(ui, |ui| {
+                            for id in rows {
+                                let clicked = match id {
+                                    "picture" => {
+                                        let label = if overlay_on {
+                                            "Performance overlay: On"
+                                        } else {
+                                            "Performance overlay: Off"
+                                        };
+                                        menu_style::action(ui, Icon::Overlay, label, None).clicked()
+                                    }
+                                    _ => menu_style::action(ui, Icon::Reconnect, "Reconnect", None).clicked(),
+                                };
+                                if clicked {
+                                    row_chosen = Some(id);
+                                }
+                            }
                         });
                     }
                 }
@@ -1417,6 +1446,11 @@ impl<'a> App<'a> {
         self.overlay.bitrate_kbps = kbps;
         if slid {
             self.set_bitrate(kbps);
+        }
+        match row_chosen {
+            Some("picture") => self.menu_chosen(Chosen::Tile("overlay")),
+            Some("reconnect") => self.reconnect(),
+            _ => {}
         }
         if shown.scrim_clicked {
             self.close_menu();
