@@ -5,6 +5,7 @@
 mod app;
 mod extras;
 mod gfx;
+mod guests;
 mod hosts;
 mod input;
 mod log;

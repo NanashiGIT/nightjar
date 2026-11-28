@@ -1,8 +1,12 @@
 //! The host's stream extras the Control Center offers on the TV, kept as the desktop keeps them
 //! (`desktop-media/src/stream/quick_suspend.rs`, `dvr.rs`): Quick Suspend pauses the game on the
 //! PC (control message 0x554B), Instant Replay saves the PC's last moments or records
-//! (0x554A). Each is offered only when the stream announced its message.
+//! (0x554A). Each is offered only when the stream announced its message. Also the PC's night
+//! mode and headphone surround switches.
 
+use nightjar_core::http::HostClient;
+use nightjar_core::http::native_api::audio::{Audio, AudioWrite, HEADPHONE_SURROUND, NIGHT_MODE, reason};
+use nightjar_core::http::native_api::radeon::{Change, ControlState, Value};
 use nightjar_policy::quick_suspend as policy;
 use rubylight_protocol::quick_suspend::{
     ClientRequest, HostState as SuspendReport, Op as SuspendOp, State as Suspend,
@@ -115,5 +119,155 @@ impl InstantReplay {
             Outcome::Refused => "The PC didn’t save the clip.".to_owned(),
             Outcome::Failed => "Saving the clip failed on the PC.".to_owned(),
         }
+    }
+}
+
+/// The PC's night mode and headphone surround (Rubylight's `/audio`), kept as the desktop keeps
+/// them (`desktop-media/src/stream/menu_extras.rs`): read as the stream controls open, so they
+/// show the PC's state, and changed live for this stream.
+#[derive(Default)]
+pub struct HostAudio {
+    /// The switches the PC offers this device, from its native capabilities; None until read.
+    offered: Option<Vec<&'static str>>,
+    audio: Option<Audio>,
+    /// The PC offers switches but didn't say their state.
+    unread: bool,
+    /// A read or a change is on its way.
+    pub busy: bool,
+}
+
+/// What came back from the PC for [`HostAudio`].
+pub enum AudioAnswer {
+    Read {
+        offered: Option<Vec<&'static str>>,
+        audio: Result<Option<Audio>, String>,
+    },
+    Changed(Result<Audio, String>),
+}
+
+/// One switch as the stream controls show it.
+pub struct Switch {
+    pub id: &'static str,
+    pub on: bool,
+    pub enabled: bool,
+    /// Why this stream doesn't apply it now.
+    pub note: Option<String>,
+}
+
+pub fn audio_label(id: &str) -> &'static str {
+    if id == NIGHT_MODE { "Night mode" } else { "Headphone surround" }
+}
+
+/// The switches the PC offers, read once per stream, and their state now.
+pub fn read_host_audio(client: &HostClient, offered: Option<Vec<&'static str>>) -> AudioAnswer {
+    let offered = match offered {
+        Some(offered) => offered,
+        None => match client.native_capabilities() {
+            Ok(capabilities) => {
+                let allowed = capabilities.permissions.view || capabilities.permissions.launch;
+                [NIGHT_MODE, HEADPHONE_SURROUND]
+                    .into_iter()
+                    .filter(|id| allowed && capabilities.features.iter().any(|f| f == id))
+                    .collect()
+            }
+            Err(e) => {
+                return AudioAnswer::Read {
+                    offered: None,
+                    audio: Err(e.to_string()),
+                };
+            }
+        },
+    };
+    let audio = if offered.is_empty() {
+        Ok(None)
+    } else {
+        client.audio().map(Some).map_err(|e| e.to_string())
+    };
+    AudioAnswer::Read {
+        offered: Some(offered),
+        audio,
+    }
+}
+
+/// Turns one switch on or off for this stream.
+pub fn write_host_audio(client: &HostClient, id: &str, on: bool) -> AudioAnswer {
+    let write = AudioWrite {
+        changes: vec![Change {
+            id: id.into(),
+            value: Value::Bool(on),
+        }],
+    };
+    AudioAnswer::Changed(client.write_audio(&write).map_err(|e| e.to_string()))
+}
+
+impl HostAudio {
+    /// Whether opening the stream controls should read the switches: not while one is on its way,
+    /// nor again once the PC said it offers none.
+    pub fn wants_read(&self) -> bool {
+        !self.busy && !self.offered.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    pub fn offered(&self) -> Option<Vec<&'static str>> {
+        self.offered.clone()
+    }
+
+    /// The offered switches the PC's answer has, in the PC's state.
+    pub fn switches(&self) -> Vec<Switch> {
+        let (Some(offered), Some(audio)) = (&self.offered, &self.audio) else {
+            return Vec::new();
+        };
+        offered
+            .iter()
+            .filter_map(|&id| {
+                let setting = audio.settings.iter().find(|s| s.id == id)?;
+                Some(Switch {
+                    id,
+                    on: setting.value == Some(Value::Bool(true)),
+                    enabled: setting.state == ControlState::Configurable && !self.busy,
+                    note: match setting.reason.as_deref() {
+                        None => None,
+                        Some(reason::NEXT_STREAM) => Some("Applies next stream".to_owned()),
+                        Some(_) => setting.message.clone(),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// The line the menu shows when the PC offers switches but their state couldn't be read.
+    pub fn problem(&self) -> Option<&'static str> {
+        self.unread.then_some("The PC’s audio settings could not be read")
+    }
+
+    pub fn shown(&self) -> bool {
+        !self.switches().is_empty() || self.problem().is_some()
+    }
+
+    /// Takes the PC's answer; a failed change is the text to show.
+    pub fn answered(&mut self, answer: AudioAnswer) -> Result<(), String> {
+        self.busy = false;
+        match answer {
+            AudioAnswer::Read { offered, audio } => {
+                if offered.is_some() {
+                    self.offered = offered;
+                }
+                match audio {
+                    Ok(audio) => {
+                        self.audio = audio;
+                        self.unread = false;
+                    }
+                    Err(error) => {
+                        crate::logf!("the PC's audio settings were not read: {error}");
+                        self.audio = None;
+                        self.unread = self.offered.as_ref().is_some_and(|o| !o.is_empty());
+                    }
+                }
+            }
+            AudioAnswer::Changed(Ok(audio)) => self.audio = Some(audio),
+            AudioAnswer::Changed(Err(error)) => {
+                return Err(format!("Could not change the PC’s audio: {error}"));
+            }
+        }
+        Ok(())
     }
 }

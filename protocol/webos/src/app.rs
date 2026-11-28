@@ -72,6 +72,10 @@ pub enum Event {
     Curtain(rubylight_protocol::launch_curtain::CurtainState),
     /// A line to show from a worker.
     Toast(String),
+    /// The PC's guests on this game, read or changed.
+    Guests(crate::guests::GuestsAnswer),
+    /// The PC's night mode and headphone surround, read or changed.
+    HostAudio(crate::extras::AudioAnswer),
     /// A sleep, restart, shut down or host update worker's answer.
     Power(crate::power::Answer),
     /// The PC's answer to approving or denying a device waiting to pair.
@@ -131,6 +135,10 @@ struct Overlay {
     curtain_native: bool,
     suspend: crate::extras::QuickSuspend,
     replay: crate::extras::InstantReplay,
+    host_audio: crate::extras::HostAudio,
+    guests: crate::guests::Guests,
+    /// A join request came in: the Guests page opens on the next frame.
+    select_guests: bool,
 }
 
 impl Default for Overlay {
@@ -155,6 +163,9 @@ impl Default for Overlay {
             curtain_native: false,
             suspend: crate::extras::QuickSuspend::default(),
             replay: crate::extras::InstantReplay::default(),
+            host_audio: crate::extras::HostAudio::default(),
+            guests: crate::guests::Guests::default(),
+            select_guests: false,
         }
     }
 }
@@ -1064,6 +1075,113 @@ impl<'a> App<'a> {
         self.overlay.page = MenuPage::Grid;
         self.overlay.focus_first = true;
         self.dirty = true;
+        self.refresh_host_audio();
+    }
+
+    /// Whether this stream's PC answers the native API (night mode, headphone surround).
+    fn stream_native(&self) -> Option<String> {
+        let running = self.running.as_ref()?;
+        let id = self.id_of(&running.uuid)?;
+        let host = self.model.get(id)?;
+        host.info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.has(Feature::NativeApi))
+            .then(|| running.uuid.clone())
+    }
+
+    /// Reads the PC's sound switches as the stream controls open, on a worker.
+    fn refresh_host_audio(&mut self) {
+        if !self.overlay.host_audio.wants_read() {
+            return;
+        }
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        let Ok(client) = self.hosts.client(&uuid) else {
+            return;
+        };
+        let offered = self.overlay.host_audio.offered();
+        self.overlay.host_audio.busy = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::HostAudio(crate::extras::read_host_audio(&client, offered)));
+        });
+    }
+
+    /// Reads who plays along when due, on a worker.
+    fn poll_guests(&mut self) {
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        if !self.overlay.guests.start_read(Instant::now()) {
+            return;
+        }
+        let client = match self.hosts.client(&uuid) {
+            Ok(client) => client,
+            Err(_) => return self.overlay.guests.read_failed(),
+        };
+        let offered = self.overlay.guests.offered();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            crate::guests::read(&client, offered, |answer| {
+                let _ = tx.send(Event::Guests(answer));
+            });
+        });
+    }
+
+    /// Sends one guest action, or keeps it until the read or action out answers.
+    fn guest_action(&mut self, action: nightjar_core::http::GuestAction) {
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        let Some(action) = self.overlay.guests.queue(action) else {
+            return;
+        };
+        let client = self.hosts.client(&uuid);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let answer = match client {
+                Ok(client) => crate::guests::act(&client, &action),
+                Err(e) => crate::guests::GuestsAnswer::Changed(Err(e)),
+            };
+            let _ = tx.send(Event::Guests(answer));
+        });
+    }
+
+    /// Makes an invite to play over the internet with the PC's default permission.
+    fn create_invite(&mut self) {
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        self.overlay.guests.invite = crate::guests::Invite::Making;
+        let client = self.hosts.client(&uuid);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let answer = match client {
+                Ok(client) => crate::guests::make_invite(&client),
+                Err(e) => crate::guests::GuestsAnswer::Invite(Err(e)),
+            };
+            let _ = tx.send(Event::Guests(answer));
+        });
+    }
+
+    /// Turns one of the PC's sound switches on or off; its answer sets what the menu shows.
+    fn set_host_audio(&mut self, id: &'static str, on: bool) {
+        if self.overlay.host_audio.busy {
+            return;
+        }
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        let client = match self.hosts.client(&uuid) {
+            Ok(client) => client,
+            Err(e) => return self.toast(format!("Could not change the PC’s audio: {e}")),
+        };
+        self.overlay.host_audio.busy = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::HostAudio(crate::extras::write_host_audio(&client, id, on)));
+        });
     }
 
     fn close_menu(&mut self) {
@@ -1238,6 +1356,9 @@ impl<'a> App<'a> {
             self.update_stats();
         }
         self.follow_curtain();
+        if self.running.is_some() && self.overlay.curtain.is_none() {
+            self.poll_guests();
+        }
         if self.streaming_input()
             && self.pads.mouse_active()
             && let Some(running) = &self.running
@@ -1483,6 +1604,31 @@ impl<'a> App<'a> {
             } => self.pads.rumble(self.sdl, controller, low, high),
             Event::ConnectionPoor(poor) => self.overlay.poor = poor,
             Event::Toast(text) => self.toast(text),
+            Event::Guests(answer) => {
+                for line in self.overlay.guests.answered(answer, Instant::now()) {
+                    self.toast(line);
+                }
+                if let Some(action) = self.overlay.guests.take_pending() {
+                    self.guest_action(action);
+                }
+                if let Some(name) = self.overlay.guests.take_prompt() {
+                    if !self.overlay.open {
+                        self.open_menu();
+                    }
+                    if self.overlay.page == MenuPage::Grid {
+                        self.overlay.select_guests = true;
+                    } else {
+                        self.toast(format!("{name} wants to join your game"));
+                    }
+                }
+                self.dirty = true;
+            }
+            Event::HostAudio(answer) => {
+                if let Err(text) = self.overlay.host_audio.answered(answer) {
+                    self.toast(text);
+                }
+                self.dirty = true;
+            }
             Event::Power(crate::power::Answer::Power { uuid, ask, name, action, confirmed, result }) => {
                 let Some(id) = self.id_of(&uuid) else {
                     return;
@@ -1792,11 +1938,11 @@ impl<'a> App<'a> {
             image_clipboard: false,
             commands: commands.iter().any(|c| !c.is_empty()),
             session: false,
-            host_audio: false,
+            host_audio: self.overlay.host_audio.shown(),
             controller_audio: false,
             usb: false,
             controller_settings: false,
-            guests: false,
+            guests: self.overlay.guests.shown(),
             suspend: self.overlay.suspend.tile(),
             dvr: self.overlay.replay.offer(),
             exits: self.exits(),
@@ -1865,6 +2011,22 @@ impl<'a> App<'a> {
         let mut slid = false;
         let overlay_on = self.launcher.settings.overlay;
         let mut row_chosen: Option<&'static str> = None;
+        let audio_switches = self.overlay.host_audio.switches();
+        let audio_problem = self.overlay.host_audio.problem();
+        let mut audio_set: Option<(&'static str, bool)> = None;
+        let mut guest_actions: Vec<nightjar_desktop_ui::stream_overlay_widgets::GuestUiAction> = Vec::new();
+        if std::mem::take(&mut self.overlay.select_guests) && page == MenuPage::Grid {
+            // Who waits to join is on the Control Center's Guests page.
+            self.overlay.center.select(ctx, Module::Guests);
+        }
+        let guests_read = self.overlay.guests.read().cloned();
+        let may_invite = self.overlay.guests.may_invite();
+        let invite = &self.overlay.guests.invite;
+        let invite_view = || match invite {
+            crate::guests::Invite::None => nightjar_desktop_ui::stream_overlay_widgets::GuestsInviteView::None,
+            crate::guests::Invite::Making => nightjar_desktop_ui::stream_overlay_widgets::GuestsInviteView::Making,
+            crate::guests::Invite::Made(made) => nightjar_desktop_ui::stream_overlay_widgets::GuestsInviteView::Made(made),
+        };
         let shown = center::show(
             ctx,
             &mut self.overlay.center,
@@ -1888,7 +2050,7 @@ impl<'a> App<'a> {
                     // what a TV does: exporting statistics and Help are the desktop's.
                     let rows: Vec<&'static str> = dock
                         .page(module)
-                        .map(|p| p.rows.iter().copied().filter(|id| matches!(*id, "picture" | "reconnect")).collect())
+                        .map(|p| p.rows.iter().copied().filter(|id| matches!(*id, "picture" | "reconnect" | "night_mode" | "guests")).collect())
                         .unwrap_or_default();
                     if module == Module::Picture {
                         ui.add_space(cards::GAP);
@@ -1900,6 +2062,46 @@ impl<'a> App<'a> {
                         ui.add_space(cards::GAP);
                         menu_style::group(ui, |ui| {
                             for id in rows {
+                                if id == "guests" {
+                                    match &guests_read {
+                                        Some(read) => guest_actions.extend(
+                                            nightjar_desktop_ui::stream_overlay_widgets::show_guests(
+                                                ui,
+                                                read,
+                                                may_invite,
+                                                invite_view(),
+                                            ),
+                                        ),
+                                        None => {
+                                            ui.weak("Waiting for the PC…");
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if id == "night_mode" {
+                                    // The PC's night mode and headphone surround, as it answered
+                                    // when the Control Center opened.
+                                    for switch in &audio_switches {
+                                        let mut on = switch.on;
+                                        let label = crate::extras::audio_label(switch.id);
+                                        let changed = ui
+                                            .add_enabled_ui(switch.enabled, |ui| {
+                                                menu_style::switch(ui, Icon::Speaker, label, &mut on)
+                                            })
+                                            .inner
+                                            .changed();
+                                        if changed {
+                                            audio_set = Some((switch.id, on));
+                                        }
+                                        if let Some(note) = &switch.note {
+                                            menu_style::note(ui, note);
+                                        }
+                                    }
+                                    if let Some(problem) = audio_problem {
+                                        menu_style::note(ui, problem);
+                                    }
+                                    continue;
+                                }
                                 let clicked = match id {
                                     "picture" => {
                                         let label = if overlay_on {
@@ -1993,6 +2195,18 @@ impl<'a> App<'a> {
             }
             Some(_) => self.unavailable(),
             None => {}
+        }
+        if let Some((id, on)) = audio_set {
+            self.set_host_audio(id, on);
+        }
+        for action in guest_actions {
+            use nightjar_desktop_ui::stream_overlay_widgets::GuestUiAction;
+            match action {
+                GuestUiAction::Guest(action) => self.guest_action(action),
+                GuestUiAction::CreateInvite => self.create_invite(),
+                GuestUiAction::ResetInvite => self.overlay.guests.invite = crate::guests::Invite::None,
+                GuestUiAction::Toast(text) => self.toast(text.to_owned()),
+            }
         }
         match row_chosen {
             Some("picture") => self.menu_chosen(Chosen::Tile("overlay")),
