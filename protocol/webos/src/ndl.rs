@@ -101,6 +101,7 @@ type LoadCallback = extern "C" fn(c_int, i64, *const c_char);
 struct Api {
     _lib: Library,
     init: unsafe extern "C" fn(*const c_char) -> c_int,
+    quit: Option<unsafe extern "C" fn() -> c_int>,
     get_error: unsafe extern "C" fn() -> *const c_char,
     load: unsafe extern "C" fn(*mut DataInfo, Option<LoadCallback>) -> c_int,
     unload: unsafe extern "C" fn() -> c_int,
@@ -113,6 +114,8 @@ struct Api {
 
 struct State {
     initialized: bool,
+    /// The app id NDL was started with, to start it again.
+    app_id: CString,
     loaded: bool,
     loaded_at: Instant,
     video: VideoInfo,
@@ -167,6 +170,7 @@ impl Ndl {
                 }
                 Api {
                     init: need!(b"NDL_DirectMediaInit\0"),
+                    quit: lib.get(b"NDL_DirectMediaQuit\0").ok().map(|f| *f),
                     get_error: need!(b"NDL_DirectMediaGetError\0"),
                     load: need!(b"NDL_DirectMediaLoad\0"),
                     unload: need!(b"NDL_DirectMediaUnload\0"),
@@ -187,6 +191,7 @@ impl Ndl {
                 api,
                 state: Mutex::new(State {
                     initialized: false,
+                    app_id: CString::default(),
                     loaded: false,
                     loaded_at: Instant::now(),
                     video: VideoInfo::default(),
@@ -222,14 +227,32 @@ impl Ndl {
             return Ok(());
         }
         let id = std::env::var("APPID").unwrap_or_else(|_| app_id.to_owned());
-        let id = CString::new(id).unwrap_or_default();
+        state.app_id = CString::new(id).unwrap_or_default();
         // SAFETY: a valid C string; NDL copies it.
-        if unsafe { (self.api.init)(id.as_ptr()) } != 0 {
+        if unsafe { (self.api.init)(state.app_id.as_ptr()) } != 0 {
             return Err(format!("NDL could not start: {}", self.error()));
         }
         state.initialized = true;
-        logf!("ndl: initialised");
+        logf!("ndl: initialised for {:?}", state.app_id);
         Ok(())
+    }
+
+    /// Stops and starts NDL again, for a load it refused.
+    fn restart(&self, state: &mut State) -> bool {
+        let Some(quit) = self.api.quit else {
+            return false;
+        };
+        // SAFETY: plain calls; `app_id` is a valid C string.
+        unsafe {
+            quit();
+            if (self.api.init)(state.app_id.as_ptr()) != 0 {
+                logf!("ndl: restart failed: {}", self.error());
+                state.initialized = false;
+                return false;
+            }
+        }
+        logf!("ndl: restarted");
+        true
     }
 
     /// Whether the TV plays 6-channel PCM (webOS 7 and later, with a multichannel output).
@@ -285,9 +308,17 @@ impl Ndl {
             sample_rate: PCM_RATE_48KHZ,
         };
         // SAFETY: `info` is a complete DataInfo; the strings are 'static.
-        let rc = unsafe { (self.api.load)(&mut info, Some(load_callback)) };
+        let mut rc = unsafe { (self.api.load)(&mut info, Some(load_callback)) };
         if rc != 0 {
-            return Err(format!("The TV's decoder refused the stream: {}", self.error()));
+            let first = self.error();
+            logf!("ndl: load refused ({first}); restarting NDL and trying once more");
+            if self.restart(state) {
+                // SAFETY: as above.
+                rc = unsafe { (self.api.load)(&mut info, Some(load_callback)) };
+            }
+            if rc != 0 {
+                return Err(format!("The TV's decoder refused the stream: {}", self.error()));
+            }
         }
         state.loaded = true;
         state.loaded_at = Instant::now();

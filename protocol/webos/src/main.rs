@@ -60,15 +60,6 @@ fn run() -> i32 {
     ] {
         sdl.hint(name, value);
     }
-    // NDL starts before SDL takes the video plane: webOS 6 refuses NDL_DirectMediaInit once SDL
-    // video is up (Aurora TV's finding); webOS 11 takes either order.
-    let multichannel = match ndl::ndl().and_then(|n| n.init(APP_ID).map(|()| n)) {
-        Ok(n) => n.multichannel(),
-        Err(e) => {
-            logf!("{e}");
-            false
-        }
-    };
     // SAFETY: SDL_Init on the main thread before any other SDL call.
     let rc = unsafe {
         (sdl.init)(sdl::INIT_VIDEO | sdl::INIT_EVENTS | sdl::INIT_JOYSTICK | sdl::INIT_GAMECONTROLLER)
@@ -77,6 +68,16 @@ fn run() -> i32 {
         logf!("SDL_Init failed: {}", sdl.error());
         return 1;
     }
+    // NDL starts once SDL's video is up and before the window, in moonlight-tv's order with this
+    // same SDL-webOS: NDL drives the video plane through the SDL it links, and started before
+    // SDL_Init it refuses every load later ("player is not loaded").
+    let multichannel = match ndl::ndl().and_then(|n| n.init(APP_ID).map(|()| n)) {
+        Ok(n) => n.multichannel(),
+        Err(e) => {
+            logf!("{e}");
+            false
+        }
+    };
     let mut gfx = match gfx::Gfx::new(&sdl) {
         Ok(gfx) => gfx,
         Err(e) => {
