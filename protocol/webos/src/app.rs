@@ -146,7 +146,9 @@ impl<'a> App<'a> {
             logf!("first start: interface size {} %", settings.ui_zoom);
             let _ = store.save_settings(&settings);
         }
-        let launcher = Launcher::new(settings, store.profiles(), store.shortcuts(), TV_DISPLAY);
+        let mut launcher = Launcher::new(settings, store.profiles(), store.shortcuts(), TV_DISPLAY);
+        // Settings leaves out what only the desktop app does with a stream.
+        launcher.tv = true;
         egui.options_mut(|o| o.zoom_with_keyboard = false);
         let waker: nightjar_desktop_config::hosts_types::Waker = Arc::new(|| {});
         let mut app = Self {
