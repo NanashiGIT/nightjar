@@ -10,8 +10,12 @@ use egui::{Pos2, Rect, Vec2, ViewportId, ViewportInfo};
 
 use crate::sdl::{self, GlContext, Sdl, Window};
 
-/// Nightjar's screens are laid out on a 1920×1080 canvas, scaled to the window.
-pub const CANVAS_HEIGHT: f32 = 1080.0;
+/// The window's own scale: 1 for the TV's 1920×1080 interface plane. The interface's zoom
+/// (its Interface size) multiplies it, as on the desktop.
+const CANVAS_HEIGHT: f32 = 1080.0;
+
+/// What the window is cleared to under Nightjar's screens (the desktop launcher's).
+const BACKGROUND: [f32; 4] = [0x14 as f32 / 255.0, 0x16 as f32 / 255.0, 0x1F as f32 / 255.0, 1.0];
 
 pub struct Gfx {
     window: *mut Window,
@@ -62,7 +66,6 @@ impl Gfx {
             let painter = egui_glow::Painter::new(gl, "", None, false)
                 .map_err(|e| format!("The interface could not start: {e}"))?;
             let egui = egui::Context::default();
-            crate::ui::style(&egui);
             Ok(Self {
                 window,
                 context,
@@ -88,10 +91,18 @@ impl Gfx {
         (w.max(1), h.max(1))
     }
 
-    /// Draws one frame. `transparent` clears the window so the video plane shows through.
-    pub fn frame(&mut self, sdl: &Sdl, transparent: bool, mut draw: impl FnMut(&mut egui::Ui)) {
+    /// Draws one frame with `events` as its input. `transparent` clears the window so the video
+    /// plane shows through.
+    pub fn frame(
+        &mut self,
+        sdl: &Sdl,
+        transparent: bool,
+        events: Vec<egui::Event>,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) {
         let (w, h) = self.drawable_size(sdl);
-        let ppp = h as f32 / CANVAS_HEIGHT;
+        let native = h as f32 / CANVAS_HEIGHT;
+        let ppp = native * self.egui.zoom_factor();
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -99,12 +110,16 @@ impl Gfx {
             )),
             time: Some(self.start.elapsed().as_secs_f64()),
             focused: true,
+            events,
+            max_texture_side: Some(4096),
             ..Default::default()
         };
         raw.viewports.insert(
             ViewportId::ROOT,
             ViewportInfo {
-                native_pixels_per_point: Some(ppp),
+                native_pixels_per_point: Some(native),
+                monitor_size: Some(Vec2::new(w as f32 / native, h as f32 / native)),
+                focused: Some(true),
                 ..Default::default()
             },
         );
@@ -112,17 +127,7 @@ impl Gfx {
         let primitives = self
             .egui
             .tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
-        let clear = if transparent {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            let c = crate::ui::BACKGROUND;
-            [
-                f32::from(c.r()) / 255.0,
-                f32::from(c.g()) / 255.0,
-                f32::from(c.b()) / 255.0,
-                1.0,
-            ]
-        };
+        let clear = if transparent { [0.0, 0.0, 0.0, 0.0] } else { BACKGROUND };
         self.painter.clear([w, h], clear);
         self.painter.paint_and_update_textures(
             [w, h],

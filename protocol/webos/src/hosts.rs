@@ -12,59 +12,13 @@ use nightjar_core::hosts::pairing::{PairSecret, execute_pair_checked};
 use nightjar_core::hosts::HostEntry;
 use nightjar_core::http::HostClient;
 use nightjar_policy::hosts::pairing::PairFailureKind;
-use nightjar_policy::hosts::{DEFAULT_HTTP_PORT, HostReachState};
+use nightjar_policy::hosts::DEFAULT_HTTP_PORT;
 use nightjar_policy::http::{App, ServerInfo};
 
 use crate::app::Event;
 use crate::logf;
 
 const MDNS_SERVICE: &str = "_nvstream._tcp.local.";
-
-/// A PC as the screens show it.
-#[derive(Clone, Debug)]
-pub struct Pc {
-    pub uuid: String,
-    pub name: String,
-    pub address: String,
-    pub online: Option<bool>,
-    pub paired: bool,
-    pub running_game: i32,
-    pub can_wake: bool,
-}
-
-impl Pc {
-    fn from_snapshot(s: &HostSnapshot) -> Self {
-        let shared = &s.entry.shared;
-        let name = s
-            .alias
-            .clone()
-            .or_else(|| shared.alias.clone())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| {
-                if shared.name.is_empty() {
-                    shared.address.clone()
-                } else {
-                    shared.name.clone()
-                }
-            });
-        Self {
-            uuid: shared.unique_id.clone(),
-            name,
-            address: s
-                .active_endpoint
-                .as_ref()
-                .map_or_else(|| shared.address.clone(), |e| e.address.clone()),
-            online: match s.state {
-                HostReachState::Online => Some(true),
-                HostReachState::Offline => Some(false),
-                HostReachState::Unknown => None,
-            },
-            paired: s.paired,
-            running_game: s.running_game_id,
-            can_wake: shared.can_wake(),
-        }
-    }
-}
 
 /// Where and how to reach a PC for one request.
 struct Reach {
@@ -79,6 +33,15 @@ pub struct Hosts {
     events: Sender<Event>,
     _mdns: Option<mdns_sd::ServiceDaemon>,
     adding: Arc<Mutex<HashSet<String>>>,
+    covers: Sender<CoverJob>,
+}
+
+/// One cover the interface asked for.
+struct CoverJob {
+    uuid: String,
+    app_id: i32,
+    version: String,
+    client: Result<HostClient, String>,
 }
 
 impl Hosts {
@@ -91,26 +54,16 @@ impl Hosts {
             let _ = tx.send(Event::HostsChanged);
         })));
         manager.start_polling();
+        let covers = start_cover_worker(events.clone());
         let mut hosts = Self {
             manager,
             events,
             _mdns: None,
             adding: Arc::new(Mutex::new(HashSet::new())),
+            covers,
         };
         hosts._mdns = hosts.start_discovery();
         Ok(hosts)
-    }
-
-    pub fn pcs(&self) -> Vec<Pc> {
-        let mut pcs: Vec<Pc> = self
-            .manager
-            .snapshots()
-            .iter()
-            .filter(|s| !s.entry.shared.unique_id.is_empty())
-            .map(Pc::from_snapshot)
-            .collect();
-        pcs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        pcs
     }
 
     fn reach(&self, uuid: &str) -> Option<Reach> {
@@ -274,65 +227,55 @@ impl Hosts {
         });
     }
 
-    /// Fetches the covers of `apps` that `have` lacks, one at a time, from the cache in the data
-    /// folder or from the PC; each arrives as `Event::Cover`. A cover is cached shrunk to tile size
-    /// under its app's art version, and a PC's placeholder (no cover of its own) as an empty file.
-    pub fn load_covers(&self, uuid: &str, apps: Vec<App>, have: HashSet<i32>) {
+    /// Asks for one game's cover; it arrives as `Event::Cover` or `Event::CoverMissing`.
+    pub fn load_cover(&self, uuid: &str, app_id: i32, version: &str) {
+        let _ = self.covers.send(CoverJob {
+            uuid: uuid.to_owned(),
+            app_id,
+            version: version.to_owned(),
+            client: self.client(uuid),
+        });
+    }
+
+    /// The engine's view of every PC, for the interface's model.
+    pub fn snapshots(&self) -> Vec<HostSnapshot> {
+        self.manager.snapshots()
+    }
+
+    /// Takes in what another writer saved to `hosts.json` (per-PC settings from the interface).
+    pub fn reload(&self) {
+        self.manager.reload_from_store();
+    }
+
+    pub fn rename(&self, uuid: &str, alias: &str) {
+        let alias = alias.trim();
+        if let Err(e) = self
+            .manager
+            .rename_computer(uuid, (!alias.is_empty()).then_some(alias))
+        {
+            logf!("rename {uuid}: {e}");
+        }
+        let _ = self.events.send(Event::HostsChanged);
+    }
+
+    /// Unpairs on the PC where it answers, and forgets its certificate here either way.
+    pub fn unpair(&self, uuid: &str) {
+        let manager = self.manager.clone();
         let events = self.events.clone();
         let uuid = uuid.to_owned();
         let client = self.client(&uuid);
-        let dir = crate::paths::data_dir().join("covers").join(safe_name(&uuid));
-        std::thread::Builder::new()
-            .name("covers".into())
-            .spawn(move || {
-                let _ = std::fs::create_dir_all(&dir);
-                for app in apps.into_iter().filter(|a| a.id > 0 && !have.contains(&a.id)) {
-                    let file = dir.join(format!("{}-{}.png", app.id, safe_name(&app.art_version)));
-                    let cover = match std::fs::read(&file) {
-                        // An empty file: the PC has no cover of its own for this app.
-                        Ok(cached) if cached.is_empty() => continue,
-                        Ok(cached) => image::load_from_memory(&cached).ok().map(|i| i.to_rgba8()),
-                        Err(_) => {
-                            let Ok(client) = client.as_ref() else {
-                                return;
-                            };
-                            let bytes = match client.box_art(app.id) {
-                                Ok(bytes) => bytes,
-                                Err(e) => {
-                                    logf!("cover of {}: {e}", app.name);
-                                    continue;
-                                }
-                            };
-                            if nightjar_core::http::is_placeholder_box_art(&bytes) {
-                                let _ = std::fs::write(&file, b"");
-                                continue;
-                            }
-                            let thumb = thumbnail(&bytes);
-                            if let Some(thumb) = &thumb
-                                && let Err(e) = thumb.save_with_format(&file, image::ImageFormat::Png)
-                            {
-                                logf!("cover of {} not cached: {e}", app.name);
-                            }
-                            thumb
-                        }
-                    };
-                    let Some(cover) = cover else {
-                        logf!("cover of {} could not be decoded", app.name);
-                        continue;
-                    };
-                    let size = [cover.width() as usize, cover.height() as usize];
-                    let image = egui::ColorImage::from_rgba_unmultiplied(size, cover.as_raw());
-                    let sent = events.send(Event::Cover {
-                        uuid: uuid.clone(),
-                        app_id: app.id,
-                        image,
-                    });
-                    if sent.is_err() {
-                        return;
-                    }
-                }
-            })
-            .ok();
+        std::thread::spawn(move || {
+            if let Ok(client) = client
+                && let Err(e) = nightjar_core::hosts::pairing::execute_unpair_verified(&client)
+            {
+                logf!("unpair {uuid}: {e:?}");
+            }
+            if let Err(e) = manager.forget_certificate(&uuid) {
+                logf!("forget certificate {uuid}: {e}");
+            }
+            manager.poll_host(&uuid, true);
+            let _ = events.send(Event::HostsChanged);
+        });
     }
 
     pub fn quit_app(&self, uuid: &str) {
@@ -422,6 +365,70 @@ fn add_in_background(
         }
         let _ = events.send(Event::HostsChanged);
     });
+}
+
+/// One thread fetches covers in the order asked, from the cache in the data folder or the PC. A
+/// cover is cached shrunk under its art version, and a PC's placeholder as an empty file.
+fn start_cover_worker(events: Sender<Event>) -> Sender<CoverJob> {
+    let (tx, rx) = std::sync::mpsc::channel::<CoverJob>();
+    let root = crate::paths::data_dir().join("covers");
+    let _ = std::thread::Builder::new().name("covers".into()).spawn(move || {
+        while let Ok(job) = rx.recv() {
+            let dir = root.join(safe_name(&job.uuid));
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join(format!("{}-{}.png", job.app_id, safe_name(&job.version)));
+            let cover = match std::fs::read(&file) {
+                Ok(cached) if cached.is_empty() => None,
+                Ok(cached) => image::load_from_memory(&cached).ok().map(|i| i.to_rgba8()),
+                Err(_) => match job.client.as_ref().map(|c| c.box_art(job.app_id)) {
+                    Ok(Ok(bytes)) if nightjar_core::http::is_placeholder_box_art(&bytes) => {
+                        let _ = std::fs::write(&file, b"");
+                        None
+                    }
+                    Ok(Ok(bytes)) => {
+                        let thumb = thumbnail(&bytes);
+                        if let Some(thumb) = &thumb
+                            && let Err(e) = thumb.save_with_format(&file, image::ImageFormat::Png)
+                        {
+                            logf!("cover {} not cached: {e}", job.app_id);
+                        }
+                        thumb
+                    }
+                    Ok(Err(e)) => {
+                        logf!("cover {}: {e}", job.app_id);
+                        None
+                    }
+                    Err(e) => {
+                        logf!("cover {}: {e}", job.app_id);
+                        None
+                    }
+                },
+            };
+            let event = match cover {
+                Some(cover) => {
+                    let size = [cover.width() as usize, cover.height() as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, cover.as_raw());
+                    // The backdrop Home tints in the cover's colours, baked here off the UI thread.
+                    let ambient = nightjar_desktop_ui::ambient::bake(&image);
+                    Event::Cover {
+                        uuid: job.uuid,
+                        app_id: job.app_id,
+                        version: job.version,
+                        image,
+                        ambient,
+                    }
+                }
+                None => Event::CoverMissing {
+                    uuid: job.uuid,
+                    app_id: job.app_id,
+                },
+            };
+            if events.send(event).is_err() {
+                return;
+            }
+        }
+    });
+    tx
 }
 
 /// A cover from the PC (PNG or JPEG) at a little over the size a tile draws it.

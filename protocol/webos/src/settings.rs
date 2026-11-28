@@ -1,117 +1,95 @@
-//! The TV app's few settings, kept in `webos_settings.json` in the data folder. Each has a
-//! measured default, so a first stream needs none of them.
+//! What a stream asks for, from Nightjar's shared settings: the same catalog the desktop app
+//! edits (`nightjar_desktop_config`), with each PC's and game's own settings applied first.
 
-use std::fs;
+use nightjar_desktop_config::config::{AudioChannels, CodecPreference, Settings};
+use nightjar_desktop_config::stream_types::{Display, stream_mode};
+use nightjar_policy::viewport_scale::{FormFactor, Viewport, scale};
 
-use serde::{Deserialize, Serialize};
+/// The panel a "native" stream size follows: a 4K TV at 60 Hz.
+pub const TV_DISPLAY: Display = Display {
+    width: 3840,
+    height: 2160,
+    refresh_hz: 60.0,
+    refresh_reported: false,
+};
 
-const FILE: &str = "webos_settings.json";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
-    /// HEVC where the PC offers it, else H.264.
+    /// The best the PC offers of HEVC and H.264.
     Auto,
     H264,
     Hevc,
+    Av1,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    /// Stream height: 720, 1080, 1440 or 2160 (16:9).
+#[derive(Clone, Debug)]
+pub struct StreamOptions {
+    pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// 0 picks the bitrate from the size and rate.
     pub bitrate_kbps: u32,
     pub codec: Codec,
     pub hdr: bool,
     pub surround: bool,
-    pub statistics: bool,
+    pub play_audio_on_host: bool,
+    pub sops: bool,
 }
 
-impl Default for Settings {
-    fn default() -> Self {
+impl StreamOptions {
+    /// `settings` already holds the PC's and the game's own values. Surround plays as 5.1 PCM
+    /// where the TV's output takes six channels, else stereo.
+    pub fn from_settings(settings: &Settings, multichannel: bool) -> Self {
+        let (width, height, fps, _) = stream_mode(settings, TV_DISPLAY);
+        let bitrate_kbps = if settings.bitrate_kbps == 0 {
+            nightjar_policy::bitrate::default_kbps(width, height, fps)
+        } else {
+            settings.bitrate_kbps
+        };
+        let codec = match settings.codec {
+            CodecPreference::H264 => Codec::H264,
+            CodecPreference::Hevc => Codec::Hevc,
+            CodecPreference::Av1 => Codec::Av1,
+            // PyroWave needs a GPU decoder the TV lacks.
+            CodecPreference::Auto | CodecPreference::PyroWave | CodecPreference::PyroWave444 => Codec::Auto,
+        };
         Self {
-            height: 1080,
-            fps: 60,
-            bitrate_kbps: 0,
-            codec: Codec::Auto,
-            hdr: false,
-            surround: false,
-            statistics: false,
-        }
-    }
-}
-
-pub const HEIGHTS: [u32; 4] = [720, 1080, 1440, 2160];
-pub const RATES: [u32; 3] = [30, 60, 120];
-/// The bitrates to choose from, up to 300 Mbps; 0 is Automatic.
-pub const BITRATES_KBPS: [u32; 15] = [
-    0, 5_000, 10_000, 15_000, 20_000, 30_000, 40_000, 50_000, 60_000, 80_000, 100_000, 150_000,
-    200_000, 250_000, 300_000,
-];
-
-impl Settings {
-    pub fn load() -> Self {
-        let path = crate::paths::data_dir().join(FILE);
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self) {
-        let path = crate::paths::data_dir().join(FILE);
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, text).is_ok() {
-                let _ = fs::rename(tmp, path);
-            }
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            codec,
+            hdr: settings.hdr,
+            surround: multichannel && settings.audio != AudioChannels::Stereo,
+            play_audio_on_host: settings.play_audio_on_host,
+            sops: settings.sops,
         }
     }
 
-    pub fn width(&self) -> u32 {
-        self.height * 16 / 9
-    }
-
-    /// The bitrate a stream asks for: the chosen one, or Nightjar's default for its size and rate.
-    pub fn stream_kbps(&self) -> u32 {
-        if self.bitrate_kbps > 0 {
-            self.bitrate_kbps
-        } else {
-            nightjar_policy::bitrate::default_kbps(self.width(), self.height, self.fps)
-        }
-    }
-
-    pub fn resolution_label(&self) -> String {
-        match self.height {
-            2160 => "4K (3840×2160)".to_owned(),
-            1440 => "1440p (2560×1440)".to_owned(),
-            720 => "720p (1280×720)".to_owned(),
-            _ => "1080p (1920×1080)".to_owned(),
-        }
-    }
-
-    pub fn bitrate_label(&self) -> String {
-        if self.bitrate_kbps == 0 {
-            format!("Automatic ({} Mbps)", self.stream_kbps() / 1000)
-        } else {
-            format!("{} Mbps", self.bitrate_kbps / 1000)
-        }
-    }
-
-    pub fn codec_label(&self) -> &'static str {
+    pub fn codec_name(&self) -> &'static str {
         match self.codec {
             Codec::Auto => "Automatic",
             Codec::H264 => "H.264",
             Codec::Hevc => "HEVC",
+            Codec::Av1 => "AV1",
         }
     }
 }
 
-/// The next value after `current` in `values`, wrapping around (`step` -1 goes back).
-pub fn cycle(values: &[u32], current: u32, step: i32) -> u32 {
-    let at = values.iter().position(|v| *v == current).unwrap_or(0) as i32;
-    let n = values.len() as i32;
-    values[(at + step).rem_euclid(n) as usize]
+/// The interface size a TV's 1920×1080 plane gets on a first start: Nightjar's TV rule
+/// (`nightjar_policy::viewport_scale`, as on Android TV), rounded to an Interface size step.
+pub fn tv_zoom_percent() -> u32 {
+    let viewport = Viewport {
+        width_dp: 1920.0,
+        height_dp: 1080.0,
+        dpi: 0.0,
+        form: FormFactor::Tv,
+        user_scale_pct: 100,
+        tv_compact: false,
+    };
+    let percent = (scale(&viewport).ui * 100.0).round() as u32;
+    nightjar_policy::settings_catalog_gen::UI_ZOOM_STEPS
+        .iter()
+        .copied()
+        .min_by_key(|step| step.abs_diff(percent))
+        .unwrap_or(150)
 }

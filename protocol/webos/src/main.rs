@@ -14,7 +14,6 @@ mod paths;
 mod sdl;
 mod settings;
 mod stream;
-mod ui;
 
 /// The app id in `appinfo.json`; webOS also passes it to the process as `APPID`.
 pub const APP_ID: &str = "com.butterpollo.nightjar";
@@ -114,7 +113,9 @@ fn run() -> i32 {
         }
         if app.needs_frame() {
             let transparent = app.transparent();
-            gfx.frame(&sdl, transparent, |ui| app.draw(ui));
+            let events = app.take_input();
+            gfx.frame(&sdl, transparent, events, |ui| app.draw(ui));
+            app.after_frame();
         }
     }
     logf!("exiting");

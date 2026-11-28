@@ -20,14 +20,14 @@ use nightjar_policy::http::{App, AppControl, AppRole, Feature, ServerInfo};
 use crate::app::Event;
 use crate::logf;
 use crate::media::{self, MediaShared};
-use crate::settings::{Codec, Settings};
+use crate::settings::{Codec, StreamOptions};
 
 /// What a stream needs to start.
 pub struct Request {
     pub uuid: String,
     pub address: String,
     pub app: App,
-    pub settings: Settings,
+    pub options: StreamOptions,
     pub gamepad_mask: u16,
 }
 
@@ -157,18 +157,21 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 }
 
 /// The `VIDEO_FORMAT_*` this TV decodes for the settings, before the host's offer narrows them.
-fn offered_formats(settings: &Settings) -> u32 {
-    let mut formats = VIDEO_FORMAT_H264;
-    if settings.codec != Codec::H264 {
-        formats |= VIDEO_FORMAT_H265;
-        if settings.hdr {
-            formats |= VIDEO_FORMAT_H265_MAIN10;
+fn offered_formats(options: &StreamOptions) -> u32 {
+    match options.codec {
+        Codec::H264 => VIDEO_FORMAT_H264,
+        Codec::Hevc => {
+            VIDEO_FORMAT_H265 | if options.hdr { VIDEO_FORMAT_H265_MAIN10 } else { 0 }
+        }
+        Codec::Av1 => {
+            VIDEO_FORMAT_AV1_MAIN8 | if options.hdr { VIDEO_FORMAT_AV1_MAIN10 } else { 0 }
+        }
+        Codec::Auto => {
+            VIDEO_FORMAT_H264
+                | VIDEO_FORMAT_H265
+                | if options.hdr { VIDEO_FORMAT_H265_MAIN10 } else { 0 }
         }
     }
-    if settings.codec == Codec::Hevc {
-        formats &= !VIDEO_FORMAT_H264;
-    }
-    formats
 }
 
 /// Starts `request` on a worker thread; the result arrives as `Event::StreamStarted` or
@@ -193,7 +196,7 @@ fn connect(
     interrupt: &Interrupt,
 ) -> Result<Running, String> {
     let client = client?;
-    let settings = &request.settings;
+    let settings = &request.options;
     let _ = events.send(Event::Stage("Contacting the PC…".into()));
     let info: ServerInfo = client.server_info_https().map_err(|e| format!("The PC could not be reached: {e}"))?;
     if !info.paired {
@@ -202,11 +205,16 @@ fn connect(
     let scm = info
         .capabilities
         .trusted_codec_mode_support(info.server_codec_mode_support);
-    let hdr = settings.hdr && settings.codec != Codec::H264 && scm & SCM_HEVC_MAIN10 != 0;
+    let hdr = settings.hdr
+        && match settings.codec {
+            Codec::H264 => false,
+            Codec::Av1 => scm & SCM_AV1_MAIN10 != 0,
+            Codec::Auto | Codec::Hevc => scm & SCM_HEVC_MAIN10 != 0,
+        };
     if settings.hdr && !hdr {
-        logf!("HDR is off for this stream: the PC does not offer HEVC Main10");
+        logf!("HDR is off for this stream: the PC does not offer a 10-bit format of this codec");
     }
-    let (width, height, fps) = (settings.width(), settings.height, settings.fps);
+    let (width, height, fps) = (settings.width, settings.height, settings.fps);
     let audio = if settings.surround {
         AudioConfiguration::SURROUND_51
     } else {
@@ -226,7 +234,8 @@ fn connect(
         audio,
         ri_key,
         ri_key_id,
-        sops: true,
+        sops: settings.sops,
+        play_local_audio: settings.play_audio_on_host,
         gamepad_mask: u32::from(request.gamepad_mask),
         persist_gamepads: false,
         ..Default::default()
@@ -278,7 +287,7 @@ fn connect(
         width: width as i32,
         height: height as i32,
         fps: fps as i32,
-        bitrate_kbps: settings.stream_kbps() as i32,
+        bitrate_kbps: settings.bitrate_kbps as i32,
         packet_size: 1392,
         audio,
         supported_video_formats: formats,
@@ -321,7 +330,7 @@ fn connect(
         width,
         height,
         fps,
-        settings.stream_kbps()
+        settings.bitrate_kbps
     );
     let session = Session::start(
         &host,

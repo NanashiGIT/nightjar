@@ -23,7 +23,7 @@ All Rust is one Cargo workspace in `protocol/`.
 | `nightjar-desktop-media` | `protocol/desktop-media/` | SDL3, FFmpeg, Opus, Vulkan/D3D11/Metal video decode and presentation (`media.rs`, `stream/`, `vulkan_video`, `kms/`, `metal/`), gamepads, and USB forwarding. |
 | `nightjar-desktop` | `protocol/desktop/` | Thin Windows, Linux and macOS binary entry, SDL3+egui host (`gui.rs`), launcher/session loop (`app/`), worker threads (`hosts/`), and OS hooks. |
 | `nightjar-android` | `protocol/android/` | `libnightjar_core.so`, the JNI side of the Android app's Rust engine. |
-| `nightjar-webos` | `protocol/webos/` | The LG webOS TV app: the TV's SDL2 and NDL DirectMedia opened at run time, an egui interface on OpenGL ES, built and packaged by `protocol/build-webos.sh` ([Nightjar on LG webOS TVs](webos.md)). |
+| `nightjar-webos` | `protocol/webos/` | The LG webOS TV app: the desktop's interface (`nightjar-desktop-ui`) on OpenGL ES, SDL-webOS and the TV's NDL DirectMedia opened at run time, built and packaged by `protocol/build-webos.sh` ([Nightjar on LG webOS TVs](webos.md)). |
 | `rubylight-protocol-ffi` | `protocol/ffi/` | A C interface to `rubylight-protocol`. |
 | `nightjar-cli` | `protocol/cli/` | A headless client for tests. |
 
@@ -87,16 +87,16 @@ Native code beside the engines, in `app/src/main/jni/`: `pyrowave-renderer/`, `v
 
 ## The webOS app
 
-A native app for LG TVs on webOS 5 and later, built for the TV's 32-bit ARM userland (`armv7-unknown-linux-gnueabi`, linked with zig) by `protocol/build-webos.sh` and packaged as an `.ipk` by `scripts/package-webos.py`. It uses `nightjar-core`'s `HostManager`, pairing and launch flow as Android does, and has a small interface and settings of its own.
+A native app for LG TVs on webOS 5 and later, built for the TV's 32-bit ARM userland (`armv7-unknown-linux-gnueabi`, linked with zig) by `protocol/build-webos.sh` and packaged as an `.ipk` by `scripts/package-webos.py`. It draws the desktop's interface (`nightjar-desktop-ui`) with the desktop's settings catalog (`nightjar-desktop-config`), and uses `nightjar-core`'s `HostManager`, pairing and launch flow as Android does.
 
 | Part | Where (`protocol/webos/src/`) |
 | --- | --- |
-| Entry, main loop | `main.rs` (LG's SDL hints, NDL start), `app.rs` (screens, focus, the stream menu, worker events) |
-| Window and drawing | `gfx.rs` (OpenGL ES 2 window, egui_glow; cleared transparent over a stream so the video plane shows), `ui.rs` (the TV screens' drawing) |
+| Entry, main loop | `main.rs` (SDL-webOS hints, NDL start), `app.rs` (the desktop interface `nightjar_desktop_ui::ui::Launcher` fed with the TV's PCs and covers, its `Command`s carried out, remote and controller input as egui keys, the Control Center over a stream) |
+| Window and drawing | `gfx.rs` (OpenGL ES 2 window, egui_glow; cleared transparent over a stream so the video plane shows) |
 | TV libraries | `sdl.rs` (SDL2 opened at run time: the packaged SDL-webOS 2.30.12 in `lib/backports/`, else the TV's), `ndl.rs` (NDL DirectMedia v2), `opus.rs` (libopus) |
-| PCs | `hosts.rs` (`HostManager`, mDNS, pairing, app lists, Wake-on-LAN) |
+| PCs | `hosts.rs` (`HostManager`, mDNS, pairing, app lists, covers, Wake-on-LAN) |
 | Stream | `stream.rs` (launch and `Session::start`), `media.rs` (the `VideoDecoder` and `AudioRenderer` on NDL), `input.rs` (keys, controllers, pointer) |
-| Settings, files | `settings.rs` (`webos_settings.json`), `paths.rs` (the data folder: `/media/developer/temp/nightjar` or the first writable fallback), `log.rs` (`nightjar.log`) |
+| Settings, files | `settings.rs` (a stream's options from the shared desktop settings catalog), `paths.rs` (the data folder: `/media/developer/temp/nightjar` or the first writable fallback), `log.rs` (`nightjar.log`) |
 
 ## Checklists
 

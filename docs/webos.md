@@ -6,17 +6,14 @@ Nightjar runs as a native app on LG TVs with webOS 5 or later, including webOS 2
 
 ## What it does
 
-- **Finds PCs** on your network, or adds one by IP address with the remote's number keys.
-- **Pairs** with a PIN that you type into the host's web page. For Sunshine that is `https://<pc>:47990`, then **PIN**.
-- **Lists the PC's games** with their covers, and starts or resumes them. It asks before closing a game that is already running.
-- **Streams** H.264 or HEVC up to 4K at 120 fps, with HDR10 and stereo or 5.1 sound.
-  - The TV's own hardware decoder plays the stream through LG's NDL DirectMedia. This is the same path moonlight-tv uses.
-- **Takes input** from game controllers (up to 16, with rumble), USB keyboards, and the Magic Remote's pointer as a mouse.
-- **Stream menu:** press **BACK** on the remote, or **Start + Back + LB + RB** on a controller.
-  - It offers Back to game, Disconnect (the game keeps running), Quit game, Show statistics, and Send Esc.
-- **The TV's own settings:** the remote's settings key opens them at any time, also over a running game. On webOS 26 this also leaves a controller's View button to webOS, which may open LG's Gaming Portal.
+The TV app shows Nightjar's own interface, the one the desktop app draws: Home with your games and their covers, the PCs, a page for every game, Settings and the same dialogs. It runs on the TV's engine, with the TV's hardware decoder (LG's NDL DirectMedia, the path moonlight-tv uses).
 
-The webOS app is smaller than the Android and desktop apps. It has seven settings: Resolution, Frame rate, Bitrate, Video codec, HDR, Surround sound and Statistics. It does not offer the host extensions those apps turn on.
+- **PCs:** found on your network, or added by address. Pairing shows a PIN to type into the host's web page; for Sunshine that is `https://<pc>:47990`, then **PIN**. Wake-on-LAN, rename, unpair and remove work as on the desktop.
+- **Games:** covers from the PC, start, resume and quit, with each PC's and each game's own settings.
+- **Settings:** the shared Nightjar settings. On the TV a stream follows Resolution, Frame rate, Bitrate, Video codec (Automatic, H.264, HEVC or AV1), HDR, Audio (surround plays as 5.1 where the TV's output takes it), Play audio on the PC, Optimise game settings, the statistics overlay and Interface size. Settings for the desktop's own decoders, upscalers and windows have no effect on the TV.
+- **Input:** the remote (arrows, OK, BACK, the coloured keys for options), the Magic Remote's pointer, game controllers and USB keyboards.
+- **During a stream:** **BACK** on the remote, or **Start + Back + LB + RB** on a controller, opens the Control Center. It offers back to game, statistics, reconnect, disconnect (the game keeps running) and quit game.
+- **The TV's own settings:** the remote's settings key opens them at any time, also over a running game. On webOS 26 this also leaves a controller's View button to webOS, which may open LG's Gaming Portal.
 
 ## Install with webOS Dev Manager
 

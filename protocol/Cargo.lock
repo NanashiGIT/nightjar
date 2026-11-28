@@ -1644,6 +1644,8 @@ dependencies = [
  "libloading",
  "mdns-sd",
  "nightjar-core",
+ "nightjar-desktop-config",
+ "nightjar-desktop-ui",
  "nightjar-policy",
  "rubylight-protocol",
  "serde",

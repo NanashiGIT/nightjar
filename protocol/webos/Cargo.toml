@@ -17,6 +17,9 @@ path = "src/main.rs"
 [dependencies]
 nightjar-core = { path = "../client" }
 nightjar-policy = { path = "../policy" }
+# The desktop app's interface and its settings catalog, shared with the TV.
+nightjar-desktop-ui = { path = "../desktop-ui" }
+nightjar-desktop-config = { path = "../desktop-config" }
 rubylight-protocol = { path = "../core" }
 egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
 egui_glow = { version = "0.37", default-features = false }
