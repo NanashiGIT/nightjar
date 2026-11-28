@@ -134,6 +134,9 @@ struct Overlay {
     health_drops: u64,
     /// Seconds of statistics taken, for the log's line every 30 s.
     stats_seconds: u64,
+    /// The frames' timings since the log's last line, and the loss counters it last wrote.
+    log_timing: crate::media::Timing,
+    logged_losses: (u64, u64, u64),
     /// The launch curtain while it is down: the PC's desktop stays hidden until the game is in front.
     curtain: Option<nightjar_policy::launch_curtain::Curtain>,
     /// The host lifts its own curtain when told (`dismiss_launch_curtain`).
@@ -141,6 +144,8 @@ struct Overlay {
     suspend: crate::extras::QuickSuspend,
     replay: crate::extras::InstantReplay,
     host_audio: crate::extras::HostAudio,
+    /// Controller settings was chosen once: the page says the stream ends before it leaves for them.
+    settings_asked: bool,
     guests: crate::guests::Guests,
     /// A join request came in: the Guests page opens on the next frame.
     select_guests: bool,
@@ -165,11 +170,14 @@ impl Default for Overlay {
             doctor_undo_kbps: None,
             health_drops: 0,
             stats_seconds: 0,
+            log_timing: crate::media::Timing::default(),
+            logged_losses: (0, 0, 0),
             curtain: None,
             curtain_native: false,
             suspend: crate::extras::QuickSuspend::default(),
             replay: crate::extras::InstantReplay::default(),
             host_audio: crate::extras::HostAudio::default(),
+            settings_asked: false,
             guests: crate::guests::Guests::default(),
             select_guests: false,
         }
@@ -1858,15 +1866,38 @@ impl<'a> App<'a> {
         let frame_ms = 1000.0 / running.fps.max(1) as f32;
         let tv_buffer = running.media.take_render_buffer();
         let waiting = stats.decode_queue_len as f32 + tv_buffer.map_or(0.0, |(_, most)| most as f32);
+        // Each stage a frame passes that Nightjar can see, this second and for the log's line.
+        let second = running.media.take_timing();
+        let summary = second.summary();
+        self.overlay.log_timing.merge(second);
+        let rtt_ms = stats.rtt.map(|(rtt, _)| rtt.as_secs_f32() * 1000.0);
+        let losses = (stats.video.frame_drops, stats.video.packets_recovered, stats.frames_need_idr);
         self.overlay.stats_seconds += 1;
-        if self.overlay.stats_seconds % 30 == 1 {
-            match tv_buffer {
-                Some((now, most)) => logf!(
-                    "video: TV render buffer {now} frames (most {most}), Nightjar queue {}, {rx_fps:.1} fps in, {dec_fps:.1} fps out",
-                    stats.decode_queue_len
-                ),
-                None => logf!("video: the TV does not report its render buffer"),
+        // Every 30 s, once frames arrive (before the first, NDL has nothing to tell).
+        if self.overlay.stats_seconds % 30 == 0 && decoded > 0 {
+            let log = std::mem::take(&mut self.overlay.log_timing);
+            let tv = match tv_buffer {
+                Some((now, most)) => format!("{now} frames (most {most})"),
+                None => "not reported".to_owned(),
+            };
+            let (lost, recovered, idr) = self.overlay.logged_losses;
+            if let Some(t) = log.summary() {
+                logf!(
+                    "video 30 s: host {}, transfer {:.1} ms (most {:.1}), Nightjar {:.2} ms (most {:.1}), TV buffer {tv}, round trip {}, frames {:.0} KB (most {:.0}), {rx_fps:.1} fps in, {dec_fps:.1} out, lost {} recovered {} key frames asked {}",
+                    t.host.map_or_else(|| "–".to_owned(), |(avg, p95)| format!("{avg:.1} ms (p95 {p95:.1})")),
+                    t.arrive.0,
+                    t.arrive.1,
+                    t.handoff.0,
+                    t.handoff.1,
+                    rtt_ms.map_or_else(|| "–".to_owned(), |ms| format!("{ms:.0} ms")),
+                    t.kb.0,
+                    t.kb.1,
+                    losses.0.saturating_sub(lost),
+                    losses.1.saturating_sub(recovered),
+                    losses.2.saturating_sub(idr),
+                );
             }
+            self.overlay.logged_losses = losses;
         }
         let sample = nightjar_policy::stats::Stats {
             now_ms: self.overlay.started.elapsed().as_millis() as u64,
@@ -1882,6 +1913,7 @@ impl<'a> App<'a> {
             queue_ms: Some(waiting * frame_ms),
             received_fps: Some(rx_fps as f32),
             released_fps: Some(dec_fps as f32),
+            host_p95_ms: summary.as_ref().and_then(|t| t.host.map(|(_, p95)| p95)),
             ..Default::default()
         };
         self.overlay.health_drops = drops;
@@ -1915,11 +1947,26 @@ impl<'a> App<'a> {
                 },
             ),
             ("Round trip".into(), rtt),
+        ];
+        // The stages of the delay Nightjar can see; the TV's decoding and picture processing it
+        // cannot, so they are not in the sum.
+        if let Some(t) = &summary {
+            if let Some((avg, p95)) = t.host {
+                self.overlay.stats.push(("PC encode".into(), format!("{avg:.1} ms (p95 {p95:.1})")));
+            }
+            self.overlay.stats.push(("Frame transfer".into(), format!("{:.1} ms (most {:.1})", t.arrive.0, t.arrive.1)));
+            self.overlay.stats.push(("Nightjar".into(), format!("{:.2} ms (most {:.1})", t.handoff.0, t.handoff.1)));
+            self.overlay.stats.push(("Frame size".into(), format!("{:.0} KB (most {:.0})", t.kb.0, t.kb.1)));
+            let tv_ms = tv_buffer.map_or(0.0, |(now, _)| now as f32 * frame_ms);
+            let sum = rtt_ms.unwrap_or(0.0) / 2.0 + t.host.map_or(0.0, |(avg, _)| avg) + t.arrive.0 + t.handoff.0 + tv_ms;
+            self.overlay.stats.push(("Measured delay".into(), format!("≈ {sum:.0} ms + TV decoding and picture")));
+        }
+        self.overlay.stats.extend([
             (
                 "Frames lost".into(),
                 format!("{} · recovered {}", stats.video.frame_drops, stats.video.packets_recovered),
             ),
-        ];
+        ]);
         self.dirty = true;
     }
 
@@ -2055,7 +2102,7 @@ impl<'a> App<'a> {
             host_audio: self.overlay.host_audio.shown(),
             controller_audio: false,
             usb: false,
-            controller_settings: false,
+            controller_settings: true,
             guests: self.overlay.guests.shown(),
             suspend: self.overlay.suspend.tile(),
             dvr: self.overlay.replay.offer(),
@@ -2125,6 +2172,7 @@ impl<'a> App<'a> {
         let mut slid = false;
         let overlay_on = self.launcher.settings.overlay;
         let mut row_chosen: Option<&'static str> = None;
+        let settings_asked = self.overlay.settings_asked;
         let audio_switches = self.overlay.host_audio.switches();
         let audio_problem = self.overlay.host_audio.problem();
         let mut audio_set: Option<(&'static str, bool)> = None;
@@ -2164,7 +2212,7 @@ impl<'a> App<'a> {
                     // what a TV does: exporting statistics and Help are the desktop's.
                     let rows: Vec<&'static str> = dock
                         .page(module)
-                        .map(|p| p.rows.iter().copied().filter(|id| matches!(*id, "picture" | "reconnect" | "night_mode" | "guests")).collect())
+                        .map(|p| p.rows.iter().copied().filter(|id| matches!(*id, "picture" | "reconnect" | "night_mode" | "guests" | "controller_settings")).collect())
                         .unwrap_or_default();
                     if module == Module::Picture {
                         ui.add_space(cards::GAP);
@@ -2217,6 +2265,20 @@ impl<'a> App<'a> {
                                     continue;
                                 }
                                 let clicked = match id {
+                                    // The controller editor is Settings' Controller section, as on
+                                    // the desktop: the first choice says that the stream ends and
+                                    // the game keeps running, the second leaves for it.
+                                    "controller_settings" if settings_asked => {
+                                        menu_style::note(
+                                            ui,
+                                            "Opening controller settings leaves the stream; the game keeps running on the PC.",
+                                        );
+                                        menu_style::action(ui, Icon::Controller, "Leave and open controller settings", None)
+                                            .clicked()
+                                    }
+                                    "controller_settings" => {
+                                        menu_style::action(ui, Icon::Controller, "Controller settings", None).clicked()
+                                    }
                                     "picture" => {
                                         let label = if overlay_on {
                                             "Performance overlay: On"
@@ -2323,6 +2385,12 @@ impl<'a> App<'a> {
             }
         }
         match row_chosen {
+            Some("controller_settings") if !self.overlay.settings_asked => self.overlay.settings_asked = true,
+            Some("controller_settings") => {
+                // Disconnect: the game keeps running on the PC.
+                self.end_stream(false, None);
+                self.launcher.open_settings_section("Controller");
+            }
             Some("picture") => self.menu_chosen(Chosen::Tile("overlay")),
             Some("reconnect") => self.reconnect(),
             _ => {}
