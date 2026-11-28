@@ -36,7 +36,8 @@ use nightjar_policy::hosts::HostReachState;
 use nightjar_policy::http::{App as HostApp, ServerInfo};
 
 use crate::hosts::Hosts;
-use crate::input::{self, Nav, Pads};
+use crate::input::{self, Nav};
+use crate::pads::{Action as PadAction, Pads};
 use crate::logf;
 use crate::sdl::{self, Event as SdlEvent, Sdl};
 use crate::settings::{StreamOptions, TV_DISPLAY};
@@ -72,6 +73,8 @@ pub enum Event {
     Curtain(rubylight_protocol::launch_curtain::CurtainState),
     /// A line to show from a worker.
     Toast(String),
+    /// The PC asks for a controller's motion sensor at `rate_hz` (0 stops it).
+    Motion { controller: u16, kind: u8, rate_hz: u16 },
     /// The PC's guests on this game, read or changed.
     Guests(crate::guests::GuestsAnswer),
     /// The PC's night mode and headphone surround, read or changed.
@@ -261,6 +264,8 @@ impl<'a> App<'a> {
             dirty: true,
             last_overlay_draw: Instant::now(),
         };
+        app.pads.configure(&app.launcher.settings);
+        app.pads.set_mappings(app.store.controller_mappings());
         app.model.discovering = true;
         app.model.has_identity = true;
         app.sync_model();
@@ -569,6 +574,7 @@ impl<'a> App<'a> {
             }
             sdl::CONTROLLERDEVICEADDED => {
                 if let Some((name, instance_id)) = self.pads.added(self.sdl, e.controller_which()) {
+                    self.pads_view = self.pads.view();
                     self.toast(format!("Controller connected: {name}"));
                     if let Some(running) = &self.running {
                         let pads = &mut self.pads;
@@ -578,6 +584,7 @@ impl<'a> App<'a> {
             }
             sdl::CONTROLLERDEVICEREMOVED => {
                 if let Some(number) = self.pads.removed(self.sdl, e.controller_which()) {
+                    self.pads_view = self.pads.view();
                     self.toast("Controller disconnected".to_owned());
                     if let Some(running) = &self.running {
                         let pads = &self.pads;
@@ -598,17 +605,20 @@ impl<'a> App<'a> {
                         }
                     }
                 } else if self.streaming_input() {
-                    let mut menu = false;
+                    let mut action = None;
                     if let Some(running) = &self.running {
                         let pads = &mut self.pads;
-                        menu = running.session.input(|q| pads.button(q, which, button, down));
+                        action = running.session.input(|q| pads.button(q, which, button, down));
                     }
-                    if menu {
-                        self.open_menu();
+                    self.pad_action(action);
+                } else {
+                    // The Controller test page shows what the controller sends.
+                    self.pads.observe_button(which, button, down);
+                    if down && let Some(key) = input::nav_for_button(button).and_then(Self::nav_key) {
+                        self.input_source = InputSource::Pad(Default::default());
+                        self.nav(key);
                     }
-                } else if down && let Some(key) = input::nav_for_button(button).and_then(Self::nav_key) {
-                    self.input_source = InputSource::Pad(Default::default());
-                    self.nav(key);
+                    self.dirty = true;
                 }
             }
             sdl::CONTROLLERAXISMOTION => {
@@ -619,12 +629,47 @@ impl<'a> App<'a> {
                         let pads = &mut self.pads;
                         running.session.input(|q| pads.axis(q, which, axis, value));
                     }
-                } else if let Some(key) = self.pads.stick_nav(which, axis, value).and_then(Self::nav_key) {
-                    self.input_source = InputSource::Pad(Default::default());
-                    self.nav(key);
+                } else {
+                    self.pads.observe_axis(which, axis, value);
+                    if let Some(key) = self.pads.stick_nav(which, axis, value).and_then(Self::nav_key) {
+                        self.input_source = InputSource::Pad(Default::default());
+                        self.nav(key);
+                    }
+                    if self.launcher.screen == Screen::Controllers {
+                        self.dirty = true;
+                    }
+                }
+            }
+            sdl::CONTROLLERTOUCHPADDOWN | sdl::CONTROLLERTOUCHPADMOTION | sdl::CONTROLLERTOUCHPADUP => {
+                if self.streaming_input()
+                    && let Some(running) = &self.running
+                {
+                    let pads = &mut self.pads;
+                    running.session.input(|q| pads.touchpad(q, &e));
+                }
+            }
+            sdl::CONTROLLERSENSORUPDATE => {
+                if self.streaming_input()
+                    && let Some(running) = &self.running
+                {
+                    let pads = &mut self.pads;
+                    running.session.input(|q| pads.sensor(q, &e));
                 }
             }
             _ => {}
+        }
+    }
+
+    /// What a controller asked for in a stream.
+    fn pad_action(&mut self, action: Option<PadAction>) {
+        match action {
+            Some(PadAction::Menu) => self.open_menu(),
+            Some(PadAction::Quit) => self.end_stream(false, None),
+            Some(PadAction::Mouse(on)) => {
+                let text = self.pads.mouse_toast(on);
+                self.toast(text);
+            }
+            None => {}
         }
     }
 
@@ -864,6 +909,35 @@ impl<'a> App<'a> {
                 if let Err(e) = self.store.save_settings(&self.launcher.settings) {
                     logf!("saving settings failed: {e}");
                 }
+                self.pads.configure(&self.launcher.settings);
+                self.pads_view = self.pads.view();
+            }
+            Command::ControllerSettings => {
+                self.command(Command::SaveSettings);
+                self.launcher.open(Screen::Controllers);
+                if self.launcher.controller_key.is_empty()
+                    && let Some(pad) = self.pads_view.pads.first()
+                {
+                    let (key, name) = (pad.key.clone(), pad.name.clone());
+                    self.command(Command::EditController { key, name });
+                }
+            }
+            Command::EditController { key, name } => {
+                self.command(Command::SaveControllerMapping);
+                self.launcher.controller_mapping = self.pads.mappings.get(&key).cloned().unwrap_or_default();
+                self.launcher.controller_mapping.name = name;
+                self.launcher.controller_key = key;
+            }
+            Command::SaveControllerMapping => {
+                if !self.launcher.controller_key.is_empty() {
+                    let mut mappings = self.pads.mappings.clone();
+                    mappings.insert(self.launcher.controller_key.clone(), self.launcher.controller_mapping.clone());
+                    if let Err(e) = self.store.save_controller_mappings(&mappings) {
+                        self.launcher.message("Could not save controller mapping", e.to_string());
+                    }
+                    self.pads.set_mappings(mappings);
+                    self.pads_view = self.pads.view();
+                }
             }
             Command::HostSettings(host) => {
                 if let Some(h) = self.model.get(host) {
@@ -1032,6 +1106,8 @@ impl<'a> App<'a> {
             settings = overrides.apply(&settings);
         }
         let options = StreamOptions::from_settings(&settings, self.multichannel);
+        // The controllers play with this PC's and game's own Controller settings.
+        self.pads.configure(&settings);
         logf!(
             "launch {} on {}: {}x{}@{} {} kbps {}",
             app.name,
@@ -1059,7 +1135,7 @@ impl<'a> App<'a> {
             address,
             app,
             options,
-            gamepad_mask: self.pads.mask().max(1),
+            gamepad_mask: self.pads.launch_mask(),
         };
         stream::start(self.hosts.client(&uuid), request, self.tx.clone(), interrupt);
         self.dirty = true;
@@ -1209,6 +1285,7 @@ impl<'a> App<'a> {
         self.close_menu();
         self.overlay.sample = None;
         self.overlay.poor = false;
+        self.pads.stop_motion(self.sdl);
         let uuid = running.uuid.clone();
         let client = if quit { self.hosts.client(&uuid).ok() } else { None };
         stream::stop(running, client);
@@ -1271,17 +1348,14 @@ impl<'a> App<'a> {
                 self.send_control(ClientMessage::StreamDvr(request));
             }
             Chosen::Tile("controller_mouse") => {
-                let on = !self.pads.mouse_active();
+                let mut on = false;
                 if let Some(running) = &self.running {
                     let pads = &mut self.pads;
-                    running.session.input(|q| pads.set_mouse(q, on));
+                    running.session.input(|q| on = pads.toggle_mouse(q));
                 }
                 self.close_menu();
-                self.toast(if on {
-                    "Controller mouse on: the left stick moves, A clicks, B right-clicks, the right stick scrolls.".to_owned()
-                } else {
-                    "Controller mouse off.".to_owned()
-                });
+                let text = self.pads.mouse_toast(on);
+                self.toast(text);
             }
             Chosen::Tile("shortcuts") => {
                 self.overlay.page = MenuPage::Shortcuts;
@@ -1356,6 +1430,18 @@ impl<'a> App<'a> {
             self.update_stats();
         }
         self.follow_curtain();
+        // A held Guide opens the Control Center once held long enough; a short press goes to the PC.
+        if self.streaming_input()
+            && let Some(running) = &self.running
+        {
+            let pads = &mut self.pads;
+            let now = Instant::now();
+            let mut open = false;
+            running.session.input(|q| open = pads.guide_tick(q, now));
+            if open {
+                self.open_menu();
+            }
+        }
         if self.running.is_some() && self.overlay.curtain.is_none() {
             self.poll_guests();
         }
@@ -1549,7 +1635,7 @@ impl<'a> App<'a> {
                 let pads = &mut self.pads;
                 running.session.input(|q| {
                     // Every stream starts with the controllers playing, not as a mouse.
-                    pads.set_mouse(q, false);
+                    pads.mouse_off(q);
                     pads.announce_all(q);
                 });
                 self.running_launch = Some(connecting.launch);
@@ -1602,6 +1688,7 @@ impl<'a> App<'a> {
                 low,
                 high,
             } => self.pads.rumble(self.sdl, controller, low, high),
+            Event::Motion { controller, kind, rate_hz } => self.pads.set_motion(self.sdl, controller, kind, rate_hz),
             Event::ConnectionPoor(poor) => self.overlay.poor = poor,
             Event::Toast(text) => self.toast(text),
             Event::Guests(answer) => {

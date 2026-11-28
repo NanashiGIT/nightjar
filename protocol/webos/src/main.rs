@@ -12,6 +12,7 @@ mod log;
 mod media;
 mod ndl;
 mod opus;
+mod pads;
 mod paths;
 mod power;
 mod sdl;

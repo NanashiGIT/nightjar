@@ -44,6 +44,14 @@ pub const CONTROLLERBUTTONDOWN: u32 = 0x651;
 pub const CONTROLLERBUTTONUP: u32 = 0x652;
 pub const CONTROLLERDEVICEADDED: u32 = 0x653;
 pub const CONTROLLERDEVICEREMOVED: u32 = 0x654;
+pub const CONTROLLERTOUCHPADDOWN: u32 = 0x656;
+pub const CONTROLLERTOUCHPADMOTION: u32 = 0x657;
+pub const CONTROLLERTOUCHPADUP: u32 = 0x658;
+pub const CONTROLLERSENSORUPDATE: u32 = 0x659;
+
+// SDL_SensorType.
+pub const SENSOR_ACCEL: i32 = 1;
+pub const SENSOR_GYRO: i32 = 2;
 
 // Window event ids.
 pub const WINDOWEVENT_HIDDEN: u8 = 2;
@@ -55,32 +63,18 @@ pub const WINDOWEVENT_CLOSE: u8 = 14;
 pub mod pad {
     pub const A: u8 = 0;
     pub const B: u8 = 1;
-    pub const X: u8 = 2;
     pub const Y: u8 = 3;
     pub const BACK: u8 = 4;
     pub const GUIDE: u8 = 5;
     pub const START: u8 = 6;
-    pub const LEFTSTICK: u8 = 7;
-    pub const RIGHTSTICK: u8 = 8;
-    pub const LEFTSHOULDER: u8 = 9;
-    pub const RIGHTSHOULDER: u8 = 10;
     pub const DPAD_UP: u8 = 11;
     pub const DPAD_DOWN: u8 = 12;
     pub const DPAD_LEFT: u8 = 13;
     pub const DPAD_RIGHT: u8 = 14;
-    pub const MISC1: u8 = 15;
-    pub const PADDLE1: u8 = 16;
-    pub const PADDLE2: u8 = 17;
-    pub const PADDLE3: u8 = 18;
-    pub const PADDLE4: u8 = 19;
     pub const TOUCHPAD: u8 = 20;
 
     pub const AXIS_LEFTX: u8 = 0;
     pub const AXIS_LEFTY: u8 = 1;
-    pub const AXIS_RIGHTX: u8 = 2;
-    pub const AXIS_RIGHTY: u8 = 3;
-    pub const AXIS_TRIGGERLEFT: u8 = 4;
-    pub const AXIS_TRIGGERRIGHT: u8 = 5;
 
     // SDL_GameControllerType (SDL 2.0.12+).
     pub const TYPE_XBOX360: i32 = 1;
@@ -171,6 +165,20 @@ impl Event {
     pub fn controller_axis(&self) -> (u8, i16) {
         (self.bytes[12], self.i16_at(16))
     }
+
+    fn f32_at(&self, at: usize) -> f32 {
+        f32::from_bits(self.i32_at(at) as u32)
+    }
+
+    /// `SDL_ControllerTouchpadEvent`: (touchpad, finger, x, y, pressure).
+    pub fn controller_touchpad(&self) -> (i32, i32, f32, f32, f32) {
+        (self.i32_at(12), self.i32_at(16), self.f32_at(20), self.f32_at(24), self.f32_at(28))
+    }
+
+    /// `SDL_ControllerSensorEvent`: (sensor, data).
+    pub fn controller_sensor(&self) -> (i32, [f32; 3]) {
+        (self.i32_at(12), [self.f32_at(16), self.f32_at(20), self.f32_at(24)])
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -260,6 +268,11 @@ sdl_api! {
         game_controller_get_type = b"SDL_GameControllerGetType\0": fn(*mut GameController) -> c_int;
         game_controller_rumble = b"SDL_GameControllerRumble\0": fn(*mut GameController, u16, u16, u32) -> c_int;
         game_controller_has_rumble = b"SDL_GameControllerHasRumble\0": fn(*mut GameController) -> c_int;
+        game_controller_has_button = b"SDL_GameControllerHasButton\0": fn(*mut GameController, c_int) -> c_int;
+        game_controller_has_axis = b"SDL_GameControllerHasAxis\0": fn(*mut GameController, c_int) -> c_int;
+        game_controller_has_sensor = b"SDL_GameControllerHasSensor\0": fn(*mut GameController, c_int) -> c_int;
+        game_controller_set_sensor_enabled = b"SDL_GameControllerSetSensorEnabled\0": fn(*mut GameController, c_int, c_int) -> c_int;
+        game_controller_get_num_touchpads = b"SDL_GameControllerGetNumTouchpads\0": fn(*mut GameController) -> c_int;
         webos_cursor_visibility = b"SDL_webOSCursorVisibility\0": fn(c_int) -> c_int;
     }
 }
@@ -353,6 +366,12 @@ pub struct Controller {
     pub product: u16,
     pub kind: i32,
     pub rumble: bool,
+    /// The buttons it has, as bits of `1 << SDL_GameControllerButton`.
+    pub buttons: u32,
+    pub triggers: bool,
+    pub accel: bool,
+    pub gyro: bool,
+    pub touchpads: i32,
 }
 
 impl Controller {
@@ -378,6 +397,16 @@ impl Controller {
                 Some(f) => f(handle.as_ptr()) != 0,
                 None => sdl.game_controller_rumble.is_some(),
             };
+            let gc = handle.as_ptr();
+            let buttons = match sdl.game_controller_has_button {
+                Some(f) => (0..21).filter(|&b| f(gc, b) != 0).fold(0u32, |m, b| m | 1 << b),
+                // An SDL without the query: the buttons every controller has.
+                None => 0x7fff,
+            };
+            let triggers = sdl.game_controller_has_axis.is_none_or(|f| f(gc, 4) != 0);
+            let has_sensor = |sensor| sdl.game_controller_has_sensor.is_some_and(|f| f(gc, sensor) != 0);
+            let (accel, gyro) = (has_sensor(SENSOR_ACCEL), has_sensor(SENSOR_GYRO));
+            let touchpads = sdl.game_controller_get_num_touchpads.map_or(0, |f| f(gc));
             Some(Self {
                 handle,
                 instance_id,
@@ -386,6 +415,11 @@ impl Controller {
                 product,
                 kind,
                 rumble,
+                buttons,
+                triggers,
+                accel,
+                gyro,
+                touchpads,
             })
         }
     }
@@ -393,6 +427,14 @@ impl Controller {
     pub fn close(&self, sdl: &Sdl) {
         // SAFETY: the handle came from SDL_GameControllerOpen and is closed once.
         unsafe { (sdl.game_controller_close)(self.handle.as_ptr()) };
+    }
+
+    /// Turns a motion sensor's reports on or off.
+    pub fn set_sensor(&self, sdl: &Sdl, sensor: i32, on: bool) -> bool {
+        sdl.game_controller_set_sensor_enabled.is_some_and(|f| {
+            // SAFETY: an open controller handle.
+            unsafe { f(self.handle.as_ptr(), sensor, c_int::from(on)) == 0 }
+        })
     }
 
     pub fn rumble(&self, sdl: &Sdl, low: u16, high: u16) {

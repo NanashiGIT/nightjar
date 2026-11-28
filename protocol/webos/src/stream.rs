@@ -98,6 +98,17 @@ impl Listener for EventListener {
                     high: high_frequency,
                 });
             }
+            ControlEvent::SetMotionEventState {
+                controller,
+                motion_type,
+                report_rate_hz,
+            } => {
+                let _ = self.events.send(Event::Motion {
+                    controller,
+                    kind: motion_type,
+                    rate_hz: report_rate_hz,
+                });
+            }
             ControlEvent::HdrMode { enabled, metadata } => {
                 logf!("host HDR mode: {enabled}");
                 self.media.set_hdr(enabled, metadata);
