@@ -1647,6 +1647,7 @@ dependencies = [
  "nightjar-desktop-config",
  "nightjar-desktop-ui",
  "nightjar-policy",
+ "rubylight-native-api",
  "rubylight-protocol",
  "serde",
  "serde_json",

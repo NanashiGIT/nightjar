@@ -13,7 +13,11 @@ use egui::{Align2, Key, Modifiers, PointerButton, Pos2, vec2};
 use nightjar_core::hosts::manager::HostSnapshot;
 use nightjar_core::session::Interrupt;
 use nightjar_desktop_config::config::{ClassicApps, Settings, Store};
-use nightjar_desktop_ui::hosts_model::{Apps, Art, Host as UiHost, Hosts as UiHosts, Reach};
+use nightjar_core::http::NativeLibrary;
+use nightjar_desktop_ui::hosts_model::{
+    Apps, Art, Host as UiHost, Hosts as UiHosts, Reach, merge_native,
+};
+use nightjar_policy::http::Feature;
 use nightjar_desktop_ui::input_source::InputSource;
 use nightjar_desktop_ui::pads_view::PadsView;
 use nightjar_desktop_ui::session_page::HostExit;
@@ -51,6 +55,8 @@ pub enum Event {
         ambient: egui::ColorImage,
     },
     CoverMissing { uuid: String, app_id: i32 },
+    /// A host's native API read (Rubylight): its capabilities, library, session and more.
+    Native { uuid: String, result: Result<Box<crate::hosts::NativeRead>, String> },
     Quit { uuid: String, result: Result<(), String> },
     Woke { result: Result<(), String> },
     Stage(String),
@@ -283,7 +289,10 @@ impl<'a> App<'a> {
                     HostReachState::Unknown => Reach::Unknown,
                 };
                 if let Some(info) = &snapshot.server_info {
-                    host.info = Some(info.clone());
+                    let mut info = info.clone();
+                    // What the native API added stays on the serverinfo the poll replaced.
+                    merge_native(&mut info, host.native.capabilities.as_ref());
+                    host.info = Some(info);
                 }
                 host.error = snapshot.unreachable.clone();
             }
@@ -304,6 +313,28 @@ impl<'a> App<'a> {
             .collect();
         for id in due {
             self.load_apps(id);
+        }
+        // A host with the native API (Rubylight) is read for its library, session and the rest,
+        // at most every 30 seconds while it is online.
+        let native_due: Vec<(u64, String)> = self
+            .model
+            .list
+            .iter_mut()
+            .filter(|h| {
+                h.reach == Reach::Online
+                    && h.record.server_certificate.is_some()
+                    && h.info.as_ref().is_some_and(|i| i.capabilities.has(Feature::NativeApi))
+                    && !h.native.loading
+                    && h.native.full_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+            })
+            .map(|h| {
+                h.native.loading = true;
+                h.native.full_at = Some(Instant::now());
+                (h.id, h.record.unique_id.clone())
+            })
+            .collect();
+        for (_, uuid) in native_due {
+            self.hosts.load_native(&uuid);
         }
         self.dirty = true;
     }
@@ -1076,7 +1107,9 @@ impl<'a> App<'a> {
                             apps.sort_by_key(|a| a.host_index.unwrap_or(u32::MAX));
                             host.info = Some(info);
                             // Home's games for a PC without the native library, kept for when it is off.
-                            if host.record.server_certificate.is_some() {
+                            if host.native_api() {
+                                host.set_classic_apps(None);
+                            } else if host.record.server_certificate.is_some() {
                                 let classic = ClassicApps::of(&apps);
                                 if host.set_classic_apps(Some(classic.clone()))
                                     && let Err(e) = self.store.save_classic_apps(&uuid, &classic)
@@ -1125,6 +1158,49 @@ impl<'a> App<'a> {
                         &image,
                     );
                     Arc::make_mut(&mut host.art).insert(app_id, Art::Ready(art));
+                }
+            }
+            Event::Native { uuid, result } => {
+                let Some(id) = self.id_of(&uuid) else {
+                    return;
+                };
+                if let Some(host) = self.model.get_mut(id) {
+                    host.native.loading = false;
+                    match result {
+                        Ok(read) => {
+                            let read = *read;
+                            host.native.error = None;
+                            host.native.pairing_requests = read.pairing_requests;
+                            host.native.update = read.update;
+                            if let Some(info) = host.info.as_mut() {
+                                merge_native(info, Some(&read.capabilities));
+                            }
+                            host.native.capabilities = Some(read.capabilities);
+                            if let Some(NativeLibrary {
+                                library,
+                                last_played,
+                                playtime_minutes,
+                                collections,
+                                ..
+                            }) = read.library
+                            {
+                                host.native.library = Some(Arc::new(library));
+                                host.native.last_played = Arc::new(last_played);
+                                host.native.playtime_minutes = Arc::new(playtime_minutes);
+                                host.native.collections = Arc::new(collections);
+                                host.native.library_live = true;
+                                host.set_classic_apps(None);
+                            }
+                            match read.session {
+                                Ok(session) => host.native.session = Some(session),
+                                Err(e) => host.native.error = Some(e),
+                            }
+                        }
+                        Err(e) => {
+                            host.native.pairing_requests.clear();
+                            host.native.error = Some(e);
+                        }
+                    }
                 }
             }
             Event::CoverMissing { uuid, app_id } => {
