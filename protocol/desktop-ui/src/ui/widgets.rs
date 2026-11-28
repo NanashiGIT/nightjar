@@ -698,7 +698,12 @@ impl<'a> Combo<'a> {
                 look.weak_bg_fill = Color32::TRANSPARENT;
                 look.bg_stroke = Stroke::NONE;
             }
-            self.0.show_ui(ui, add)
+            // A list taller than the screen (Resolution on a TV at 200 %) scrolls to the entry the
+            // arrow keys or a controller moved to, as the pages and menus do.
+            self.0.show_ui(ui, |ui| {
+                crate::gui::follow_focus_under(ui, "combo-list", 0.0);
+                add(ui)
+            })
         });
         let response = &shown.inner.response;
         let (rect, round) = (response.rect, response.rect.height() / 2.0);
