@@ -49,6 +49,12 @@ const HIDDEN: &[&str] = &[
     "keyboard_shortcuts",
     "capture_system_keys",
     "right_alt_as_meta",
+    // Controller: the TV's app is always in front, its USB devices stay its own, and the Control
+    // Center is driven with the D-pad.
+    "background_controllers",
+    "stream_menu_buttons",
+    "controller_audio",
+    "usb_forwarding",
     // Audio
     "microphone",
     "mic_echo_cancel",
@@ -111,7 +117,7 @@ const HIDDEN: &[&str] = &[
 ];
 
 /// Sections with no row left on a TV, left out of its section list.
-const HIDDEN_SECTIONS: &[&str] = &[en("Display & image"), en("Controls"), en("Controller"), en("Debug")];
+const HIDDEN_SECTIONS: &[&str] = &[en("Display & image"), en("Controls"), en("Debug")];
 
 pub(super) fn hides(id: &str) -> bool {
     HIDDEN.contains(&id)

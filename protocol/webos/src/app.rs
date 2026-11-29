@@ -11,9 +11,14 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, vec2};
 use nightjar_core::hosts::manager::HostSnapshot;
+use nightjar_core::control::ClientMessage;
 use nightjar_core::session::Interrupt;
 use nightjar_desktop_config::config::{ClassicApps, Settings, Store};
-use nightjar_desktop_ui::hosts_model::{Apps, Art, Host as UiHost, Hosts as UiHosts, Reach};
+use nightjar_core::http::NativeLibrary;
+use nightjar_desktop_ui::hosts_model::{
+    Apps, Art, Host as UiHost, Hosts as UiHosts, Reach, merge_native,
+};
+use nightjar_policy::http::Feature;
 use nightjar_desktop_ui::input_source::InputSource;
 use nightjar_desktop_ui::pads_view::PadsView;
 use nightjar_desktop_ui::session_page::HostExit;
@@ -31,7 +36,8 @@ use nightjar_policy::hosts::HostReachState;
 use nightjar_policy::http::{App as HostApp, ServerInfo};
 
 use crate::hosts::Hosts;
-use crate::input::{self, Nav, Pads};
+use crate::input::{self, Nav};
+use crate::pads::{Action as PadAction, Pads};
 use crate::logf;
 use crate::sdl::{self, Event as SdlEvent, Sdl};
 use crate::settings::{StreamOptions, TV_DISPLAY};
@@ -51,6 +57,8 @@ pub enum Event {
         ambient: egui::ColorImage,
     },
     CoverMissing { uuid: String, app_id: i32 },
+    /// A host's native API read (Rubylight): its capabilities, library, session and more.
+    Native { uuid: String, result: Result<Box<crate::hosts::NativeRead>, String> },
     Quit { uuid: String, result: Result<(), String> },
     Woke { result: Result<(), String> },
     Stage(String),
@@ -61,6 +69,25 @@ pub enum Event {
     ConnectionPoor(bool),
     /// The PC's answer to a bitrate change: the rate it now streams at.
     Bitrate(Result<u32, String>),
+    /// The host's launch curtain state (control message 0x5548).
+    Curtain(rubylight_protocol::launch_curtain::CurtainState),
+    /// A line to show from a worker.
+    Toast(String),
+    /// The PC asks for a controller's motion sensor at `rate_hz` (0 stops it).
+    Motion { controller: u16, kind: u8, rate_hz: u16 },
+    /// The PC's guests on this game, read or changed.
+    Guests(crate::guests::GuestsAnswer),
+    /// The PC's night mode and headphone surround, read or changed.
+    HostAudio(crate::extras::AudioAnswer),
+    /// A sleep, restart, shut down or host update worker's answer.
+    Power(crate::power::Answer),
+    /// The PC's answer to approving or denying a device waiting to pair.
+    PairingAnswer { uuid: String, request: String, name: String, denied: bool, result: Result<(), String> },
+    /// Quick Suspend's state or refusal (0x554B).
+    Suspend(rubylight_protocol::quick_suspend::HostState),
+    /// Instant Replay's state, and a clip the PC saved (0x554A).
+    ReplayState(rubylight_protocol::stream_dvr::HostState),
+    ReplayClip(rubylight_protocol::stream_dvr::ClipResult),
 }
 
 /// A start in progress: what the launcher's connecting scene shows, and how to stop it.
@@ -105,6 +132,23 @@ struct Overlay {
     /// The bitrate before the Doctor's step down, for its Undo.
     doctor_undo_kbps: Option<u32>,
     health_drops: u64,
+    /// Seconds of statistics taken, for the log's line every 30 s.
+    stats_seconds: u64,
+    /// The frames' timings since the log's last line, and the loss counters it last wrote.
+    log_timing: crate::media::Timing,
+    logged_losses: (u64, u64, u64),
+    /// The launch curtain while it is down: the PC's desktop stays hidden until the game is in front.
+    curtain: Option<nightjar_policy::launch_curtain::Curtain>,
+    /// The host lifts its own curtain when told (`dismiss_launch_curtain`).
+    curtain_native: bool,
+    suspend: crate::extras::QuickSuspend,
+    replay: crate::extras::InstantReplay,
+    host_audio: crate::extras::HostAudio,
+    /// Controller settings was chosen once: the page says the stream ends before it leaves for them.
+    settings_asked: bool,
+    guests: crate::guests::Guests,
+    /// A join request came in: the Guests page opens on the next frame.
+    select_guests: bool,
 }
 
 impl Default for Overlay {
@@ -125,6 +169,17 @@ impl Default for Overlay {
             started: Instant::now(),
             doctor_undo_kbps: None,
             health_drops: 0,
+            stats_seconds: 0,
+            log_timing: crate::media::Timing::default(),
+            logged_losses: (0, 0, 0),
+            curtain: None,
+            curtain_native: false,
+            suspend: crate::extras::QuickSuspend::default(),
+            replay: crate::extras::InstantReplay::default(),
+            host_audio: crate::extras::HostAudio::default(),
+            settings_asked: false,
+            guests: crate::guests::Guests::default(),
+            select_guests: false,
         }
     }
 }
@@ -138,6 +193,9 @@ pub struct App<'a> {
     model: UiHosts,
     /// The interface's PC ids, by the PC's unique id.
     ids: HashMap<String, u64>,
+    /// Each sleep or PC power offer's token time, by its `ask`, with the wall clock the
+    /// interface's copy drops.
+    handed: HashMap<u64, nightjar_core::hosts::power::Handed>,
     next_id: u64,
     pads_view: PadsView,
     multichannel: bool,
@@ -195,6 +253,7 @@ impl<'a> App<'a> {
             launcher,
             model: UiHosts::without_discovery(Vec::new(), waker),
             ids: HashMap::new(),
+            handed: HashMap::new(),
             next_id: 0,
             pads_view: PadsView::default(),
             multichannel,
@@ -216,6 +275,8 @@ impl<'a> App<'a> {
             dirty: true,
             last_overlay_draw: Instant::now(),
         };
+        app.pads.configure(&app.launcher.settings);
+        app.pads.set_mappings(app.store.controller_mappings());
         app.model.discovering = true;
         app.model.has_identity = true;
         app.sync_model();
@@ -230,9 +291,40 @@ impl<'a> App<'a> {
         self.running.is_some()
     }
 
-    /// Input goes to the game: a stream with its Control Center closed.
+    /// Input goes to the game: a stream with its Control Center closed and no launch curtain.
     fn streaming_input(&self) -> bool {
-        self.running.is_some() && !self.overlay.open
+        self.running.is_some() && !self.overlay.open && !self.curtain_down()
+    }
+
+    fn curtain_down(&self) -> bool {
+        self.overlay.curtain.as_ref().is_some_and(|c| c.down())
+    }
+
+    /// The curtain's Show PC screen: it lifts here, and a host that lifts its own is told.
+    fn curtain_show_screen(&mut self) {
+        let tell = self.overlay.curtain_native;
+        let Some(c) = self.overlay.curtain.as_mut() else {
+            return;
+        };
+        let tell = tell && c.host_dismissible();
+        if c.dismiss().is_none() {
+            return;
+        }
+        if tell && let Some(running) = &self.running {
+            let client = running.client.detached();
+            std::thread::spawn(move || {
+                if let Err(e) = client.dismiss_launch_curtain() {
+                    logf!("launch curtain: the PC did not take Show PC screen: {e}");
+                }
+            });
+        }
+        self.dirty = true;
+    }
+
+    /// The curtain's Cancel: the start ends, the game keeps what the PC made of it.
+    fn curtain_cancel(&mut self) {
+        self.overlay.curtain = None;
+        self.end_stream(false, None);
     }
 
     fn uuid_of(&self, id: u64) -> Option<String> {
@@ -283,7 +375,10 @@ impl<'a> App<'a> {
                     HostReachState::Unknown => Reach::Unknown,
                 };
                 if let Some(info) = &snapshot.server_info {
-                    host.info = Some(info.clone());
+                    let mut info = info.clone();
+                    // What the native API added stays on the serverinfo the poll replaced.
+                    merge_native(&mut info, host.native.capabilities.as_ref());
+                    host.info = Some(info);
                 }
                 host.error = snapshot.unreachable.clone();
             }
@@ -304,6 +399,28 @@ impl<'a> App<'a> {
             .collect();
         for id in due {
             self.load_apps(id);
+        }
+        // A host with the native API (Rubylight) is read for its library, session and the rest,
+        // at most every 30 seconds while it is online.
+        let native_due: Vec<(u64, String)> = self
+            .model
+            .list
+            .iter_mut()
+            .filter(|h| {
+                h.reach == Reach::Online
+                    && h.record.server_certificate.is_some()
+                    && h.info.as_ref().is_some_and(|i| i.capabilities.has(Feature::NativeApi))
+                    && !h.native.loading
+                    && h.native.full_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+            })
+            .map(|h| {
+                h.native.loading = true;
+                h.native.full_at = Some(Instant::now());
+                (h.id, h.record.unique_id.clone())
+            })
+            .collect();
+        for (_, uuid) in native_due {
+            self.hosts.load_native(&uuid);
         }
         self.dirty = true;
     }
@@ -468,6 +585,7 @@ impl<'a> App<'a> {
             }
             sdl::CONTROLLERDEVICEADDED => {
                 if let Some((name, instance_id)) = self.pads.added(self.sdl, e.controller_which()) {
+                    self.pads_view = self.pads.view();
                     self.toast(format!("Controller connected: {name}"));
                     if let Some(running) = &self.running {
                         let pads = &mut self.pads;
@@ -477,6 +595,7 @@ impl<'a> App<'a> {
             }
             sdl::CONTROLLERDEVICEREMOVED => {
                 if let Some(number) = self.pads.removed(self.sdl, e.controller_which()) {
+                    self.pads_view = self.pads.view();
                     self.toast("Controller disconnected".to_owned());
                     if let Some(running) = &self.running {
                         let pads = &self.pads;
@@ -488,18 +607,29 @@ impl<'a> App<'a> {
                 let down = e.kind() == sdl::CONTROLLERBUTTONDOWN;
                 let which = e.controller_which();
                 let button = e.controller_button();
-                if self.streaming_input() {
-                    let mut menu = false;
+                if self.running.is_some() && !self.overlay.open && self.curtain_down() {
+                    if down {
+                        match button {
+                            sdl::pad::A => self.curtain_show_screen(),
+                            sdl::pad::B | sdl::pad::BACK => self.curtain_cancel(),
+                            _ => {}
+                        }
+                    }
+                } else if self.streaming_input() {
+                    let mut action = None;
                     if let Some(running) = &self.running {
                         let pads = &mut self.pads;
-                        menu = running.session.input(|q| pads.button(q, which, button, down));
+                        action = running.session.input(|q| pads.button(q, which, button, down));
                     }
-                    if menu {
-                        self.open_menu();
+                    self.pad_action(action);
+                } else {
+                    // The Controller test page shows what the controller sends.
+                    self.pads.observe_button(which, button, down);
+                    if down && let Some(key) = input::nav_for_button(button).and_then(Self::nav_key) {
+                        self.input_source = InputSource::Pad(Default::default());
+                        self.nav(key);
                     }
-                } else if down && let Some(key) = input::nav_for_button(button).and_then(Self::nav_key) {
-                    self.input_source = InputSource::Pad(Default::default());
-                    self.nav(key);
+                    self.dirty = true;
                 }
             }
             sdl::CONTROLLERAXISMOTION => {
@@ -510,12 +640,47 @@ impl<'a> App<'a> {
                         let pads = &mut self.pads;
                         running.session.input(|q| pads.axis(q, which, axis, value));
                     }
-                } else if let Some(key) = self.pads.stick_nav(which, axis, value).and_then(Self::nav_key) {
-                    self.input_source = InputSource::Pad(Default::default());
-                    self.nav(key);
+                } else {
+                    self.pads.observe_axis(which, axis, value);
+                    if let Some(key) = self.pads.stick_nav(which, axis, value).and_then(Self::nav_key) {
+                        self.input_source = InputSource::Pad(Default::default());
+                        self.nav(key);
+                    }
+                    if self.launcher.screen == Screen::Controllers {
+                        self.dirty = true;
+                    }
+                }
+            }
+            sdl::CONTROLLERTOUCHPADDOWN | sdl::CONTROLLERTOUCHPADMOTION | sdl::CONTROLLERTOUCHPADUP => {
+                if self.streaming_input()
+                    && let Some(running) = &self.running
+                {
+                    let pads = &mut self.pads;
+                    running.session.input(|q| pads.touchpad(q, &e));
+                }
+            }
+            sdl::CONTROLLERSENSORUPDATE => {
+                if self.streaming_input()
+                    && let Some(running) = &self.running
+                {
+                    let pads = &mut self.pads;
+                    running.session.input(|q| pads.sensor(q, &e));
                 }
             }
             _ => {}
+        }
+    }
+
+    /// What a controller asked for in a stream.
+    fn pad_action(&mut self, action: Option<PadAction>) {
+        match action {
+            Some(PadAction::Menu) => self.open_menu(),
+            Some(PadAction::Quit) => self.end_stream(false, None),
+            Some(PadAction::Mouse(on)) => {
+                let text = self.pads.mouse_toast(on);
+                self.toast(text);
+            }
+            None => {}
         }
     }
 
@@ -531,6 +696,16 @@ impl<'a> App<'a> {
     }
 
     fn key(&mut self, down: bool, key: sdl::Key) {
+        if self.running.is_some() && !self.overlay.open && self.curtain_down() {
+            if down && !key.repeat {
+                match input::nav_for_key(&key) {
+                    Some(Nav::Back) => self.curtain_cancel(),
+                    Some(Nav::Ok) => self.curtain_show_screen(),
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self.streaming_input() {
             if input::is_back_key(&key) || input::is_exit_key(&key) {
                 // A held Back repeats; only its first press opens the Control Center.
@@ -659,6 +834,30 @@ impl<'a> App<'a> {
                 }
             }
             Command::CancelPair => {}
+            Command::SleepOffer { host, ask } => self.power(host, ask, None, None),
+            Command::Sleep { host, ask, token, at } => {
+                let at = self.handed_at(ask, at);
+                self.power(host, ask, None, Some((token, at)));
+            }
+            Command::PcPowerOffer { host, ask, action } => self.power(host, ask, Some(action), None),
+            Command::PcPower { host, ask, action, token, at } => {
+                let at = self.handed_at(ask, at);
+                self.power(host, ask, Some(action), Some((token, at)));
+            }
+            Command::InstallUpdate { host } => {
+                if let Some(uuid) = self.uuid_of(host) {
+                    let name = self.host_name(host);
+                    let client = self.hosts.client(&uuid);
+                    let send = crate::power::sender(self.tx.clone());
+                    std::thread::spawn(move || crate::power::install_update(client, uuid, name, send));
+                }
+            }
+            Command::ApprovePairing { host, request, name, pin } => {
+                self.answer_pairing(host, request, name, Some(pin));
+            }
+            Command::DenyPairing { host, request, name } => {
+                self.answer_pairing(host, request, name, None);
+            }
             Command::Unpair(host) => {
                 if let Some(uuid) = self.uuid_of(host) {
                     self.hosts.unpair(&uuid);
@@ -721,6 +920,35 @@ impl<'a> App<'a> {
                 if let Err(e) = self.store.save_settings(&self.launcher.settings) {
                     logf!("saving settings failed: {e}");
                 }
+                self.pads.configure(&self.launcher.settings);
+                self.pads_view = self.pads.view();
+            }
+            Command::ControllerSettings => {
+                self.command(Command::SaveSettings);
+                self.launcher.open(Screen::Controllers);
+                if self.launcher.controller_key.is_empty()
+                    && let Some(pad) = self.pads_view.pads.first()
+                {
+                    let (key, name) = (pad.key.clone(), pad.name.clone());
+                    self.command(Command::EditController { key, name });
+                }
+            }
+            Command::EditController { key, name } => {
+                self.command(Command::SaveControllerMapping);
+                self.launcher.controller_mapping = self.pads.mappings.get(&key).cloned().unwrap_or_default();
+                self.launcher.controller_mapping.name = name;
+                self.launcher.controller_key = key;
+            }
+            Command::SaveControllerMapping => {
+                if !self.launcher.controller_key.is_empty() {
+                    let mut mappings = self.pads.mappings.clone();
+                    mappings.insert(self.launcher.controller_key.clone(), self.launcher.controller_mapping.clone());
+                    if let Err(e) = self.store.save_controller_mappings(&mappings) {
+                        self.launcher.message("Could not save controller mapping", e.to_string());
+                    }
+                    self.pads.set_mappings(mappings);
+                    self.pads_view = self.pads.view();
+                }
             }
             Command::HostSettings(host) => {
                 if let Some(h) = self.model.get(host) {
@@ -764,6 +992,57 @@ impl<'a> App<'a> {
                 self.unavailable();
             }
         }
+    }
+
+    fn host_name(&self, id: u64) -> String {
+        self.model
+            .get(id)
+            .map(|h| h.display_name().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The token time an offer kept, or the interface's monotonic copy of it.
+    fn handed_at(&mut self, ask: u64, at: nightjar_desktop_ui::hosts_model::Handed) -> nightjar_core::hosts::power::Handed {
+        self.handed
+            .remove(&ask)
+            .unwrap_or_else(|| nightjar_core::hosts::power::Handed::from_instant(at.0))
+    }
+
+    /// Asks the PC for a sleep (`action: None`) or power token, or spends one, on a worker.
+    fn power(
+        &mut self,
+        host: u64,
+        ask: u64,
+        action: Option<nightjar_core::http::PcPower>,
+        token: Option<(String, nightjar_core::hosts::power::Handed)>,
+    ) {
+        let Some(uuid) = self.uuid_of(host) else {
+            return;
+        };
+        let name = self.host_name(host);
+        let client = self.hosts.client(&uuid);
+        let send = crate::power::sender(self.tx.clone());
+        std::thread::spawn(move || crate::power::run(client, uuid, ask, name, action, token, send));
+    }
+
+    /// Approves (with the PIN the device shows) or denies a device waiting to pair with the PC.
+    fn answer_pairing(&mut self, host: u64, request: String, name: String, pin: Option<String>) {
+        let Some(uuid) = self.uuid_of(host) else {
+            return;
+        };
+        let client = self.hosts.client(&uuid);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let denied = pin.is_none();
+            let result = client.and_then(|c| {
+                match &pin {
+                    Some(pin) => c.approve_pairing(&request, pin).map(|_| ()),
+                    None => c.deny_pairing(&request).map(|_| ()),
+                }
+                .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(Event::PairingAnswer { uuid, request, name, denied, result });
+        });
     }
 
     /// A per-PC or per-game setting changed in the interface: written to `hosts.json`, which the
@@ -838,6 +1117,8 @@ impl<'a> App<'a> {
             settings = overrides.apply(&settings);
         }
         let options = StreamOptions::from_settings(&settings, self.multichannel);
+        // The controllers play with this PC's and game's own Controller settings.
+        self.pads.configure(&settings);
         logf!(
             "launch {} on {}: {}x{}@{} {} kbps {}",
             app.name,
@@ -865,7 +1146,7 @@ impl<'a> App<'a> {
             address,
             app,
             options,
-            gamepad_mask: self.pads.mask().max(1),
+            gamepad_mask: self.pads.launch_mask(),
         };
         stream::start(self.hosts.client(&uuid), request, self.tx.clone(), interrupt);
         self.dirty = true;
@@ -881,6 +1162,113 @@ impl<'a> App<'a> {
         self.overlay.page = MenuPage::Grid;
         self.overlay.focus_first = true;
         self.dirty = true;
+        self.refresh_host_audio();
+    }
+
+    /// Whether this stream's PC answers the native API (night mode, headphone surround).
+    fn stream_native(&self) -> Option<String> {
+        let running = self.running.as_ref()?;
+        let id = self.id_of(&running.uuid)?;
+        let host = self.model.get(id)?;
+        host.info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.has(Feature::NativeApi))
+            .then(|| running.uuid.clone())
+    }
+
+    /// Reads the PC's sound switches as the stream controls open, on a worker.
+    fn refresh_host_audio(&mut self) {
+        if !self.overlay.host_audio.wants_read() {
+            return;
+        }
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        let Ok(client) = self.hosts.client(&uuid) else {
+            return;
+        };
+        let offered = self.overlay.host_audio.offered();
+        self.overlay.host_audio.busy = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::HostAudio(crate::extras::read_host_audio(&client, offered)));
+        });
+    }
+
+    /// Reads who plays along when due, on a worker.
+    fn poll_guests(&mut self) {
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        if !self.overlay.guests.start_read(Instant::now()) {
+            return;
+        }
+        let client = match self.hosts.client(&uuid) {
+            Ok(client) => client,
+            Err(_) => return self.overlay.guests.read_failed(),
+        };
+        let offered = self.overlay.guests.offered();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            crate::guests::read(&client, offered, |answer| {
+                let _ = tx.send(Event::Guests(answer));
+            });
+        });
+    }
+
+    /// Sends one guest action, or keeps it until the read or action out answers.
+    fn guest_action(&mut self, action: nightjar_core::http::GuestAction) {
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        let Some(action) = self.overlay.guests.queue(action) else {
+            return;
+        };
+        let client = self.hosts.client(&uuid);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let answer = match client {
+                Ok(client) => crate::guests::act(&client, &action),
+                Err(e) => crate::guests::GuestsAnswer::Changed(Err(e)),
+            };
+            let _ = tx.send(Event::Guests(answer));
+        });
+    }
+
+    /// Makes an invite to play over the internet with the PC's default permission.
+    fn create_invite(&mut self) {
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        self.overlay.guests.invite = crate::guests::Invite::Making;
+        let client = self.hosts.client(&uuid);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let answer = match client {
+                Ok(client) => crate::guests::make_invite(&client),
+                Err(e) => crate::guests::GuestsAnswer::Invite(Err(e)),
+            };
+            let _ = tx.send(Event::Guests(answer));
+        });
+    }
+
+    /// Turns one of the PC's sound switches on or off; its answer sets what the menu shows.
+    fn set_host_audio(&mut self, id: &'static str, on: bool) {
+        if self.overlay.host_audio.busy {
+            return;
+        }
+        let Some(uuid) = self.stream_native() else {
+            return;
+        };
+        let client = match self.hosts.client(&uuid) {
+            Ok(client) => client,
+            Err(e) => return self.toast(format!("Could not change the PC’s audio: {e}")),
+        };
+        self.overlay.host_audio.busy = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::HostAudio(crate::extras::write_host_audio(&client, id, on)));
+        });
     }
 
     fn close_menu(&mut self) {
@@ -908,6 +1296,7 @@ impl<'a> App<'a> {
         self.close_menu();
         self.overlay.sample = None;
         self.overlay.poor = false;
+        self.pads.stop_motion(self.sdl);
         let uuid = running.uuid.clone();
         let client = if quit { self.hosts.client(&uuid).ok() } else { None };
         stream::stop(running, client);
@@ -949,18 +1338,35 @@ impl<'a> App<'a> {
                 let _ = self.store.save_settings(&self.launcher.settings);
             }
             Chosen::Tile("reconnect") => self.reconnect(),
+            Chosen::Tile(id) if crate::extras::QuickSuspend::is_tile(id) => {
+                let op = crate::extras::QuickSuspend::op_for(id);
+                let request = self.overlay.suspend.request(op);
+                self.send_control(ClientMessage::QuickSuspend(request));
+                self.close_menu();
+            }
+            Chosen::Tile("save_clip") => {
+                let request = self.overlay.replay.request(rubylight_protocol::stream_dvr::Op::SaveClip);
+                self.send_control(ClientMessage::StreamDvr(request));
+                self.toast("Saving the last moments as a clip on the PC…".to_owned());
+            }
+            Chosen::Tile("record") => {
+                let op = if self.overlay.replay.recording() {
+                    rubylight_protocol::stream_dvr::Op::StopRecord
+                } else {
+                    rubylight_protocol::stream_dvr::Op::StartRecord
+                };
+                let request = self.overlay.replay.request(op);
+                self.send_control(ClientMessage::StreamDvr(request));
+            }
             Chosen::Tile("controller_mouse") => {
-                let on = !self.pads.mouse_active();
+                let mut on = false;
                 if let Some(running) = &self.running {
                     let pads = &mut self.pads;
-                    running.session.input(|q| pads.set_mouse(q, on));
+                    running.session.input(|q| on = pads.toggle_mouse(q));
                 }
                 self.close_menu();
-                self.toast(if on {
-                    "Controller mouse on: the left stick moves, A clicks, B right-clicks, the right stick scrolls.".to_owned()
-                } else {
-                    "Controller mouse off.".to_owned()
-                });
+                let text = self.pads.mouse_toast(on);
+                self.toast(text);
             }
             Chosen::Tile("shortcuts") => {
                 self.overlay.page = MenuPage::Shortcuts;
@@ -1007,8 +1413,11 @@ impl<'a> App<'a> {
             return;
         }
         match exit {
-            HostExit::End => self.end_stream(false, None),
-            HostExit::CloseGame | HostExit::QuitApp => self.end_stream(true, None),
+            HostExit::End => self.session_action(rubylight_native_api::session::ActionId::End),
+            HostExit::CloseGame => {
+                self.session_action(rubylight_native_api::session::ActionId::CloseGame)
+            }
+            HostExit::QuitApp => self.end_stream(true, None),
         }
     }
 
@@ -1030,6 +1439,22 @@ impl<'a> App<'a> {
         }
         if self.running.is_some() {
             self.update_stats();
+        }
+        self.follow_curtain();
+        // A held Guide opens the Control Center once held long enough; a short press goes to the PC.
+        if self.streaming_input()
+            && let Some(running) = &self.running
+        {
+            let pads = &mut self.pads;
+            let now = Instant::now();
+            let mut open = false;
+            running.session.input(|q| open = pads.guide_tick(q, now));
+            if open {
+                self.open_menu();
+            }
+        }
+        if self.running.is_some() && self.overlay.curtain.is_none() {
+            self.poll_guests();
         }
         if self.streaming_input()
             && self.pads.mouse_active()
@@ -1076,7 +1501,9 @@ impl<'a> App<'a> {
                             apps.sort_by_key(|a| a.host_index.unwrap_or(u32::MAX));
                             host.info = Some(info);
                             // Home's games for a PC without the native library, kept for when it is off.
-                            if host.record.server_certificate.is_some() {
+                            if host.native_api() {
+                                host.set_classic_apps(None);
+                            } else if host.record.server_certificate.is_some() {
                                 let classic = ClassicApps::of(&apps);
                                 if host.set_classic_apps(Some(classic.clone()))
                                     && let Err(e) = self.store.save_classic_apps(&uuid, &classic)
@@ -1127,6 +1554,49 @@ impl<'a> App<'a> {
                     Arc::make_mut(&mut host.art).insert(app_id, Art::Ready(art));
                 }
             }
+            Event::Native { uuid, result } => {
+                let Some(id) = self.id_of(&uuid) else {
+                    return;
+                };
+                if let Some(host) = self.model.get_mut(id) {
+                    host.native.loading = false;
+                    match result {
+                        Ok(read) => {
+                            let read = *read;
+                            host.native.error = None;
+                            host.native.pairing_requests = read.pairing_requests;
+                            host.native.update = read.update;
+                            if let Some(info) = host.info.as_mut() {
+                                merge_native(info, Some(&read.capabilities));
+                            }
+                            host.native.capabilities = Some(read.capabilities);
+                            if let Some(NativeLibrary {
+                                library,
+                                last_played,
+                                playtime_minutes,
+                                collections,
+                                ..
+                            }) = read.library
+                            {
+                                host.native.library = Some(Arc::new(library));
+                                host.native.last_played = Arc::new(last_played);
+                                host.native.playtime_minutes = Arc::new(playtime_minutes);
+                                host.native.collections = Arc::new(collections);
+                                host.native.library_live = true;
+                                host.set_classic_apps(None);
+                            }
+                            match read.session {
+                                Ok(session) => host.native.session = Some(session),
+                                Err(e) => host.native.error = Some(e),
+                            }
+                        }
+                        Err(e) => {
+                            host.native.pairing_requests.clear();
+                            host.native.error = Some(e);
+                        }
+                    }
+                }
+            }
             Event::CoverMissing { uuid, app_id } => {
                 if let Some(id) = self.id_of(&uuid)
                     && let Some(host) = self.model.get_mut(id)
@@ -1160,17 +1630,50 @@ impl<'a> App<'a> {
                     return;
                 };
                 logf!("stream started: {} ({})", running.app_name, running.codec);
+                let curtain_offered = running
+                    .media
+                    .offers(rubylight_protocol::launch_curtain::LAUNCH_CURTAIN_STATE_MESSAGE_TYPE);
+                let curtain_native = self
+                    .model
+                    .get(connecting.launch.0)
+                    .and_then(|h| h.native.capabilities.as_ref())
+                    .is_some_and(|c| {
+                        c.capabilities
+                            .features
+                            .iter()
+                            .any(|f| f == nightjar_core::http::native_api::feature::LAUNCH_CURTAIN)
+                    });
                 let pads = &mut self.pads;
                 running.session.input(|q| {
                     // Every stream starts with the controllers playing, not as a mouse.
-                    pads.set_mouse(q, false);
+                    pads.mouse_off(q);
                     pads.announce_all(q);
                 });
                 self.running_launch = Some(connecting.launch);
                 self.overlay = Overlay {
                     bitrate_kbps: running.bitrate_kbps,
+                    curtain_native,
                     ..Overlay::default()
                 };
+                self.overlay.suspend.offered = running
+                    .media
+                    .offers(rubylight_protocol::quick_suspend::QUICK_SUSPEND_MESSAGE_TYPE);
+                self.overlay.replay.offered = running
+                    .media
+                    .offers(rubylight_protocol::stream_dvr::DVR_STATE_MESSAGE_TYPE);
+                if self.overlay.suspend.offered {
+                    let request = self.overlay.suspend.request(rubylight_protocol::quick_suspend::Op::QueryState);
+                    let _ = running.session.send(ClientMessage::QuickSuspend(request));
+                }
+                if self.overlay.replay.offered {
+                    let request = self.overlay.replay.request(rubylight_protocol::stream_dvr::Op::QueryState);
+                    let _ = running.session.send(ClientMessage::StreamDvr(request));
+                }
+                let mut curtain = nightjar_policy::launch_curtain::Curtain::new(Instant::now());
+                if curtain.offered(curtain_offered).is_none() {
+                    logf!("launch curtain: down until the game is in front");
+                    self.overlay.curtain = Some(curtain);
+                }
                 self.running = Some(*running);
                 let hint = if self.pads.count() == 0 {
                     "BACK on the remote opens the Control Center."
@@ -1196,7 +1699,99 @@ impl<'a> App<'a> {
                 low,
                 high,
             } => self.pads.rumble(self.sdl, controller, low, high),
+            Event::Motion { controller, kind, rate_hz } => self.pads.set_motion(self.sdl, controller, kind, rate_hz),
             Event::ConnectionPoor(poor) => self.overlay.poor = poor,
+            Event::Toast(text) => self.toast(text),
+            Event::Guests(answer) => {
+                for line in self.overlay.guests.answered(answer, Instant::now()) {
+                    self.toast(line);
+                }
+                if let Some(action) = self.overlay.guests.take_pending() {
+                    self.guest_action(action);
+                }
+                if let Some(name) = self.overlay.guests.take_prompt() {
+                    if !self.overlay.open {
+                        self.open_menu();
+                    }
+                    if self.overlay.page == MenuPage::Grid {
+                        self.overlay.select_guests = true;
+                    } else {
+                        self.toast(format!("{name} wants to join your game"));
+                    }
+                }
+                self.dirty = true;
+            }
+            Event::HostAudio(answer) => {
+                if let Err(text) = self.overlay.host_audio.answered(answer) {
+                    self.toast(text);
+                }
+                self.dirty = true;
+            }
+            Event::Power(crate::power::Answer::Power { uuid, ask, name, action, confirmed, result }) => {
+                let Some(id) = self.id_of(&uuid) else {
+                    return;
+                };
+                if let Some(at) = result.as_ref().ok().and_then(|step| step.handed()) {
+                    self.handed.insert(ask, at);
+                }
+                match action {
+                    None => self.launcher.sleep_answered(id, ask, &name, confirmed, result.map(|s| s.sleep())),
+                    Some(action) => self.launcher.pc_power_answered(
+                        id,
+                        ask,
+                        &name,
+                        action,
+                        confirmed,
+                        result.map(|s| s.pc_power()),
+                    ),
+                }
+                if confirmed {
+                    // The PC goes away: read it again soon.
+                    self.hosts.refresh(&uuid);
+                }
+            }
+            Event::Power(crate::power::Answer::Update { uuid, name, result }) => {
+                if let Some(id) = self.id_of(&uuid) {
+                    let done = !matches!(
+                        result,
+                        Ok(nightjar_desktop_ui::hosts_model::UpdateStep::Started(_)
+                            | nightjar_desktop_ui::hosts_model::UpdateStep::Waiting(_))
+                    );
+                    self.launcher.update_answered(id, &name, result);
+                    if done {
+                        if let Some(host) = self.model.get_mut(id) {
+                            host.native.full_at = None;
+                        }
+                        self.hosts.refresh(&uuid);
+                        self.sync_model();
+                    }
+                }
+            }
+            Event::PairingAnswer { uuid, request, name, denied, result } => {
+                if let Some(id) = self.id_of(&uuid) {
+                    self.launcher.pairing_answered(id, &request, &name, denied, result);
+                    // The list of devices waiting is read again with the host's other news.
+                    if let Some(host) = self.model.get_mut(id) {
+                        host.native.full_at = None;
+                    }
+                    self.sync_model();
+                }
+            }
+            Event::Suspend(report) => {
+                if let Some(line) = self.overlay.suspend.answered(report) {
+                    self.toast(line.to_owned());
+                }
+            }
+            Event::ReplayState(report) => self.overlay.replay.state(report),
+            Event::ReplayClip(clip) => {
+                let line = self.overlay.replay.clip(&clip);
+                self.toast(line);
+            }
+            Event::Curtain(state) => {
+                if let Some(c) = self.overlay.curtain.as_mut() {
+                    c.heard(Instant::now(), state);
+                }
+            }
             Event::Bitrate(result) => {
                 self.overlay.bitrate_busy = false;
                 match result {
@@ -1211,6 +1806,32 @@ impl<'a> App<'a> {
                 }
             }
         }
+    }
+
+    /// The curtain lifts once the host says the game is in front, the picture came and its
+    /// watch ran out, saying why where the game is not (yet) there.
+    fn follow_curtain(&mut self) {
+        let (Some(running), Some(c)) = (&self.running, self.overlay.curtain.as_mut()) else {
+            return;
+        };
+        let now = Instant::now();
+        if running.media.frames.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            c.picture(now);
+        }
+        c.tick(now);
+        let Some(lift) = c.lifted().cloned() else {
+            return;
+        };
+        self.overlay.curtain = None;
+        logf!("launch curtain: lifted, {lift:?}");
+        if let Some(words) = lift.notice() {
+            let text = match lift.reason() {
+                Some(reason) => format!("{} {reason}", words.en),
+                None => words.en.to_owned(),
+            };
+            self.toast(text);
+        }
+        self.dirty = true;
     }
 
     fn update_stats(&mut self) {
@@ -1241,6 +1862,43 @@ impl<'a> App<'a> {
         self.overlay.sample = Some((now, received, decoded));
         let drops = stats.video.frame_drops;
         let frames = (rx_fps + 0.5) as u64;
+        // Pictures waiting inside the TV (NDL's render buffer), beside the ones in Nightjar's queue.
+        let frame_ms = 1000.0 / running.fps.max(1) as f32;
+        let tv_buffer = running.media.take_render_buffer();
+        let waiting = stats.decode_queue_len as f32 + tv_buffer.map_or(0.0, |(_, most)| most as f32);
+        // Each stage a frame passes that Nightjar can see, this second and for the log's line.
+        let second = running.media.take_timing();
+        let summary = second.summary();
+        self.overlay.log_timing.merge(second);
+        let rtt_ms = stats.rtt.map(|(rtt, _)| rtt.as_secs_f32() * 1000.0);
+        let losses = (stats.video.frame_drops, stats.video.packets_recovered, stats.frames_need_idr);
+        self.overlay.stats_seconds += 1;
+        // Every 30 s, once frames arrive (before the first, NDL has nothing to tell).
+        if self.overlay.stats_seconds % 30 == 0 && decoded > 0 {
+            let log = std::mem::take(&mut self.overlay.log_timing);
+            let tv = match tv_buffer {
+                Some((now, most)) => format!("{now} frames (most {most})"),
+                None => "not reported".to_owned(),
+            };
+            let (lost, recovered, idr) = self.overlay.logged_losses;
+            if let Some(t) = log.summary() {
+                logf!(
+                    "video 30 s: host {}, transfer {:.1} ms (most {:.1}), Nightjar {:.2} ms (most {:.1}), TV buffer {tv}, round trip {}, frames {:.0} KB (most {:.0}), {rx_fps:.1} fps in, {dec_fps:.1} out, lost {} recovered {} key frames asked {}",
+                    t.host.map_or_else(|| "–".to_owned(), |(avg, p95)| format!("{avg:.1} ms (p95 {p95:.1})")),
+                    t.arrive.0,
+                    t.arrive.1,
+                    t.handoff.0,
+                    t.handoff.1,
+                    rtt_ms.map_or_else(|| "–".to_owned(), |ms| format!("{ms:.0} ms")),
+                    t.kb.0,
+                    t.kb.1,
+                    losses.0.saturating_sub(lost),
+                    losses.1.saturating_sub(recovered),
+                    losses.2.saturating_sub(idr),
+                );
+            }
+            self.overlay.logged_losses = losses;
+        }
         let sample = nightjar_policy::stats::Stats {
             now_ms: self.overlay.started.elapsed().as_millis() as u64,
             recent_video: rx_fps > 0.5,
@@ -1252,9 +1910,10 @@ impl<'a> App<'a> {
                 0.0
             }),
             jitter_ms: stats.rtt.map(|(_, var)| var.as_secs_f32() * 1000.0),
-            queue_ms: Some(stats.decode_queue_len as f32 * 1000.0 / running.fps.max(1) as f32),
+            queue_ms: Some(waiting * frame_ms),
             received_fps: Some(rx_fps as f32),
             released_fps: Some(dec_fps as f32),
+            host_p95_ms: summary.as_ref().and_then(|t| t.host.map(|(_, p95)| p95)),
             ..Default::default()
         };
         self.overlay.health_drops = drops;
@@ -1277,12 +1936,37 @@ impl<'a> App<'a> {
             ),
             ("Received".into(), format!("{rx_fps:.1} fps")),
             ("Decoded".into(), format!("{dec_fps:.1} fps")),
+            (
+                "TV buffer".into(),
+                match tv_buffer {
+                    Some((now, most)) => format!(
+                        "{now} frames · ≈ {:.0} ms (most {most})",
+                        now as f32 * frame_ms
+                    ),
+                    None => "–".to_owned(),
+                },
+            ),
             ("Round trip".into(), rtt),
+        ];
+        // The stages of the delay Nightjar can see; the TV's decoding and picture processing it
+        // cannot, so they are not in the sum.
+        if let Some(t) = &summary {
+            if let Some((avg, p95)) = t.host {
+                self.overlay.stats.push(("PC encode".into(), format!("{avg:.1} ms (p95 {p95:.1})")));
+            }
+            self.overlay.stats.push(("Frame transfer".into(), format!("{:.1} ms (most {:.1})", t.arrive.0, t.arrive.1)));
+            self.overlay.stats.push(("Nightjar".into(), format!("{:.2} ms (most {:.1})", t.handoff.0, t.handoff.1)));
+            self.overlay.stats.push(("Frame size".into(), format!("{:.0} KB (most {:.0})", t.kb.0, t.kb.1)));
+            let tv_ms = tv_buffer.map_or(0.0, |(now, _)| now as f32 * frame_ms);
+            let sum = rtt_ms.unwrap_or(0.0) / 2.0 + t.host.map_or(0.0, |(avg, _)| avg) + t.arrive.0 + t.handoff.0 + tv_ms;
+            self.overlay.stats.push(("Measured delay".into(), format!("≈ {sum:.0} ms + TV decoding and picture")));
+        }
+        self.overlay.stats.extend([
             (
                 "Frames lost".into(),
                 format!("{} · recovered {}", stats.video.frame_drops, stats.video.packets_recovered),
             ),
-        ];
+        ]);
         self.dirty = true;
     }
 
@@ -1300,6 +1984,7 @@ impl<'a> App<'a> {
             return true;
         }
         let overlay = self.overlay.open
+            || self.curtain_down()
             || self.overlay.toast.is_some()
             || self.launcher.settings.overlay
             || self.overlay.poor;
@@ -1324,6 +2009,7 @@ impl<'a> App<'a> {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.points_per_pixel = 1.0 / ui.ctx().pixels_per_point().max(0.01);
         if self.streaming() {
+            self.draw_curtain(ui);
             self.draw_overlay(ui.ctx());
             return;
         }
@@ -1341,6 +2027,38 @@ impl<'a> App<'a> {
     pub fn after_frame(&mut self) {
         for command in std::mem::take(&mut self.commands) {
             self.command(command);
+        }
+    }
+
+    /// The launch curtain over the PC's desktop while the game starts.
+    fn draw_curtain(&mut self, ui: &mut egui::Ui) {
+        let (Some(running), Some(c)) = (&self.running, self.overlay.curtain.as_ref()) else {
+            return;
+        };
+        if !c.down() {
+            return;
+        }
+        let (host_id, app_id, _) = self.running_launch.unwrap_or_default();
+        let host = self.model.get(host_id);
+        let pc = host.map_or_else(String::new, |h| h.display_name().to_owned());
+        let view = c.view();
+        let pressed = nightjar_desktop_ui::ui::launch_curtain::show(
+            ui,
+            &nightjar_desktop_ui::ui::launch_curtain::Scene {
+                game: &running.app_name,
+                pc: &pc,
+                host_id,
+                app_id,
+                art: host.and_then(|h| h.art.get(&app_id)),
+                view: &view,
+                go_hint: &[],
+                cancel_hint: &[],
+            },
+        );
+        match pressed {
+            Some(nightjar_desktop_ui::ui::launch_curtain::Pressed::ShowScreen) => self.curtain_show_screen(),
+            Some(nightjar_desktop_ui::ui::launch_curtain::Pressed::Cancel) => self.curtain_cancel(),
+            None => {}
         }
     }
 
@@ -1381,17 +2099,21 @@ impl<'a> App<'a> {
             image_clipboard: false,
             commands: commands.iter().any(|c| !c.is_empty()),
             session: false,
-            host_audio: false,
+            host_audio: self.overlay.host_audio.shown(),
             controller_audio: false,
             usb: false,
-            controller_settings: false,
-            guests: false,
-            suspend: None,
-            dvr: None,
-            exits: vec![HostExit::QuitApp],
+            controller_settings: true,
+            guests: self.overlay.guests.shown(),
+            suspend: self.overlay.suspend.tile(),
+            dvr: self.overlay.replay.offer(),
+            exits: self.exits(),
         };
         let shortcuts = self.store.shortcuts();
-        let dock = stream_menu::dock(&available, shortcuts.data.len(), &Default::default(), &Gates::default());
+        let gates = Gates {
+            stream_dvr: available.dvr.is_some(),
+            ..Gates::default()
+        };
+        let dock = stream_menu::dock(&available, shortcuts.data.len(), &Default::default(), &gates);
         let page = self.overlay.page;
         let focus_first = std::mem::take(&mut self.overlay.focus_first);
         let heading = match page {
@@ -1450,6 +2172,23 @@ impl<'a> App<'a> {
         let mut slid = false;
         let overlay_on = self.launcher.settings.overlay;
         let mut row_chosen: Option<&'static str> = None;
+        let settings_asked = self.overlay.settings_asked;
+        let audio_switches = self.overlay.host_audio.switches();
+        let audio_problem = self.overlay.host_audio.problem();
+        let mut audio_set: Option<(&'static str, bool)> = None;
+        let mut guest_actions: Vec<nightjar_desktop_ui::stream_overlay_widgets::GuestUiAction> = Vec::new();
+        if std::mem::take(&mut self.overlay.select_guests) && page == MenuPage::Grid {
+            // Who waits to join is on the Control Center's Guests page.
+            self.overlay.center.select(ctx, Module::Guests);
+        }
+        let guests_read = self.overlay.guests.read().cloned();
+        let may_invite = self.overlay.guests.may_invite();
+        let invite = &self.overlay.guests.invite;
+        let invite_view = || match invite {
+            crate::guests::Invite::None => nightjar_desktop_ui::stream_overlay_widgets::GuestsInviteView::None,
+            crate::guests::Invite::Making => nightjar_desktop_ui::stream_overlay_widgets::GuestsInviteView::Making,
+            crate::guests::Invite::Made(made) => nightjar_desktop_ui::stream_overlay_widgets::GuestsInviteView::Made(made),
+        };
         let shown = center::show(
             ctx,
             &mut self.overlay.center,
@@ -1473,7 +2212,7 @@ impl<'a> App<'a> {
                     // what a TV does: exporting statistics and Help are the desktop's.
                     let rows: Vec<&'static str> = dock
                         .page(module)
-                        .map(|p| p.rows.iter().copied().filter(|id| matches!(*id, "picture" | "reconnect")).collect())
+                        .map(|p| p.rows.iter().copied().filter(|id| matches!(*id, "picture" | "reconnect" | "night_mode" | "guests" | "controller_settings")).collect())
                         .unwrap_or_default();
                     if module == Module::Picture {
                         ui.add_space(cards::GAP);
@@ -1485,7 +2224,61 @@ impl<'a> App<'a> {
                         ui.add_space(cards::GAP);
                         menu_style::group(ui, |ui| {
                             for id in rows {
+                                if id == "guests" {
+                                    match &guests_read {
+                                        Some(read) => guest_actions.extend(
+                                            nightjar_desktop_ui::stream_overlay_widgets::show_guests(
+                                                ui,
+                                                read,
+                                                may_invite,
+                                                invite_view(),
+                                            ),
+                                        ),
+                                        None => {
+                                            ui.weak("Waiting for the PC…");
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if id == "night_mode" {
+                                    // The PC's night mode and headphone surround, as it answered
+                                    // when the Control Center opened.
+                                    for switch in &audio_switches {
+                                        let mut on = switch.on;
+                                        let label = crate::extras::audio_label(switch.id);
+                                        let changed = ui
+                                            .add_enabled_ui(switch.enabled, |ui| {
+                                                menu_style::switch(ui, Icon::Speaker, label, &mut on)
+                                            })
+                                            .inner
+                                            .changed();
+                                        if changed {
+                                            audio_set = Some((switch.id, on));
+                                        }
+                                        if let Some(note) = &switch.note {
+                                            menu_style::note(ui, note);
+                                        }
+                                    }
+                                    if let Some(problem) = audio_problem {
+                                        menu_style::note(ui, problem);
+                                    }
+                                    continue;
+                                }
                                 let clicked = match id {
+                                    // The controller editor is Settings' Controller section, as on
+                                    // the desktop: the first choice says that the stream ends and
+                                    // the game keeps running, the second leaves for it.
+                                    "controller_settings" if settings_asked => {
+                                        menu_style::note(
+                                            ui,
+                                            "Opening controller settings leaves the stream; the game keeps running on the PC.",
+                                        );
+                                        menu_style::action(ui, Icon::Controller, "Leave and open controller settings", None)
+                                            .clicked()
+                                    }
+                                    "controller_settings" => {
+                                        menu_style::action(ui, Icon::Controller, "Controller settings", None).clicked()
+                                    }
                                     "picture" => {
                                         let label = if overlay_on {
                                             "Performance overlay: On"
@@ -1579,7 +2372,25 @@ impl<'a> App<'a> {
             Some(_) => self.unavailable(),
             None => {}
         }
+        if let Some((id, on)) = audio_set {
+            self.set_host_audio(id, on);
+        }
+        for action in guest_actions {
+            use nightjar_desktop_ui::stream_overlay_widgets::GuestUiAction;
+            match action {
+                GuestUiAction::Guest(action) => self.guest_action(action),
+                GuestUiAction::CreateInvite => self.create_invite(),
+                GuestUiAction::ResetInvite => self.overlay.guests.invite = crate::guests::Invite::None,
+                GuestUiAction::Toast(text) => self.toast(text.to_owned()),
+            }
+        }
         match row_chosen {
+            Some("controller_settings") if !self.overlay.settings_asked => self.overlay.settings_asked = true,
+            Some("controller_settings") => {
+                // Disconnect: the game keeps running on the PC.
+                self.end_stream(false, None);
+                self.launcher.open_settings_section("Controller");
+            }
             Some("picture") => self.menu_chosen(Chosen::Tile("overlay")),
             Some("reconnect") => self.reconnect(),
             _ => {}
@@ -1660,6 +2471,54 @@ impl<'a> App<'a> {
                 let _ = q.send_keyboard(0x8000 | code, false, held, 0);
             }
         });
+    }
+
+    /// The ways out that end the PC's session or game: a native host's End session and Close
+    /// game as its session allows them (`session_page::actions`), else the classic Quit game.
+    fn exits(&self) -> Vec<HostExit> {
+        let host = self.running_launch.and_then(|(id, ..)| self.model.get(id));
+        match host {
+            Some(h) if h.native_api() => {
+                let hints = h.native.session_hints();
+                let exits: Vec<HostExit> = nightjar_desktop_ui::session_page::actions(
+                    hints.launch,
+                    hints.host_control,
+                    h.native.session.as_ref(),
+                )
+                .into_iter()
+                .filter(|entry| entry.blocked.is_none())
+                .map(|entry| entry.exit)
+                .collect();
+                if exits.is_empty() { vec![HostExit::QuitApp] } else { exits }
+            }
+            _ => vec![HostExit::QuitApp],
+        }
+    }
+
+    /// A native session action (End session, Close game) on a worker, the stream ending after it.
+    fn session_action(&mut self, action: rubylight_native_api::session::ActionId) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let client = running.client.detached();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = client.session_action(action) {
+                logf!("session action {action:?}: {e}");
+                let _ = tx.send(Event::Toast(format!("The PC refused: {e}")));
+            }
+        });
+        self.end_stream(false, None);
+    }
+
+    /// A control message to the PC, with a line on screen when it could not go.
+    fn send_control(&mut self, message: ClientMessage) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        if let Err(e) = running.session.send(message) {
+            self.toast(format!("The PC could not be asked: {e}"));
+        }
     }
 
     fn run_command(&mut self, index: usize) {

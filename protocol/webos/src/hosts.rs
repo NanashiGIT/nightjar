@@ -36,6 +36,16 @@ pub struct Hosts {
     covers: Sender<CoverJob>,
 }
 
+/// What a host's native API said (Rubylight and hosts like it): read on a worker, put into the
+/// interface's model as the desktop does (`desktop/src/hosts/native.rs`, `events.rs`).
+pub struct NativeRead {
+    pub capabilities: nightjar_core::http::NativeCapabilities,
+    pub library: Option<nightjar_core::http::NativeLibrary>,
+    pub session: Result<rubylight_native_api::session::Session, String>,
+    pub update: Option<nightjar_core::http::HostUpdate>,
+    pub pairing_requests: Vec<nightjar_core::http::PairingRequest>,
+}
+
 /// One cover the interface asked for.
 struct CoverJob {
     uuid: String,
@@ -235,6 +245,52 @@ impl Hosts {
             version: version.to_owned(),
             client: self.client(uuid),
         });
+    }
+
+    /// Reads `uuid`'s native API on a worker; the answer arrives as `Event::Native`.
+    pub fn load_native(&self, uuid: &str) {
+        let events = self.events.clone();
+        let uuid = uuid.to_owned();
+        let client = self.client(&uuid);
+        std::thread::Builder::new()
+            .name("native".into())
+            .spawn(move || {
+                let result = (|| -> Result<Box<NativeRead>, String> {
+                    let client = client?;
+                    let capabilities = client
+                        .native_capabilities_with_files()
+                        .map_err(|e| e.to_string())?;
+                    let library = client
+                        .library()
+                        .map_err(|e| logf!("native library of {uuid} not read: {e}"))
+                        .ok();
+                    let update = capabilities
+                        .capabilities
+                        .features
+                        .iter()
+                        .any(|f| f == nightjar_core::http::FEATURE_UPDATE)
+                        .then(|| client.host_update().ok())
+                        .flatten();
+                    let pairing_requests = if capabilities.may_approve_pairing() {
+                        client.pairing_requests().map(|r| r.requests).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let session = client.session().map_err(|e| e.to_string());
+                    Ok(Box::new(NativeRead {
+                        capabilities,
+                        library,
+                        session,
+                        update,
+                        pairing_requests,
+                    }))
+                })();
+                if let Err(e) = &result {
+                    logf!("native API of {uuid} not read: {e}");
+                }
+                let _ = events.send(Event::Native { uuid, result });
+            })
+            .ok();
     }
 
     /// The engine's view of every PC, for the interface's model.

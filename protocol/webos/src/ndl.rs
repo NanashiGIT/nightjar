@@ -108,6 +108,8 @@ struct Api {
     video_play: unsafe extern "C" fn(*mut c_void, u32, i64) -> c_int,
     audio_play: unsafe extern "C" fn(*mut c_void, u32, i64) -> c_int,
     set_hdr_info: Option<unsafe extern "C" fn(HdrInfo) -> c_int>,
+    /// How many decoded pictures wait in NDL's render buffer for their time (as ss4s reads it).
+    render_buffer_length: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
     audio_support_multichannel: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
     has_register_callback: bool,
 }
@@ -177,6 +179,10 @@ impl Ndl {
                     video_play: need!(b"NDL_DirectVideoPlay\0"),
                     audio_play: need!(b"NDL_DirectAudioPlay\0"),
                     set_hdr_info: lib.get(b"NDL_DirectVideoSetHDRInfo\0").ok().map(|f| *f),
+                    render_buffer_length: lib
+                        .get(b"NDL_DirectVideoGetRenderBufferLength\0")
+                        .ok()
+                        .map(|f| *f),
                     audio_support_multichannel: lib
                         .get(b"NDL_DirectAudioSupportMultiChannel\0")
                         .ok()
@@ -367,6 +373,14 @@ impl Ndl {
             return Err(self.error());
         }
         Ok(())
+    }
+
+    /// The pictures waiting in NDL's render buffer, where this NDL tells.
+    pub fn render_buffer(&self) -> Option<i32> {
+        let get = self.api.render_buffer_length?;
+        let mut length: c_int = 0;
+        // SAFETY: NDL writes one int.
+        (unsafe { get(&mut length) } == 0).then_some(length.max(0))
     }
 
     pub fn play_audio(&self, pcm: &[i16]) -> Result<(), String> {

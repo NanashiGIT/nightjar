@@ -3,14 +3,18 @@
 //! `nightjar-core` engine. The TV's SDL2 gives the window and input, NDL DirectMedia decodes.
 
 mod app;
+mod extras;
 mod gfx;
+mod guests;
 mod hosts;
 mod input;
 mod log;
 mod media;
 mod ndl;
 mod opus;
+mod pads;
 mod paths;
+mod power;
 mod sdl;
 mod settings;
 mod stream;
@@ -25,7 +29,7 @@ fn main() {
 fn run() -> i32 {
     logf!(
         "Nightjar {} for webOS starting, data in {}{}",
-        env!("CARGO_PKG_VERSION"),
+        nightjar_desktop_config::VERSION,
         paths::data_dir().display(),
         if paths::data_dir_persistent() { "" } else { " (lost when the TV restarts)" }
     );

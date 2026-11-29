@@ -1,7 +1,7 @@
 //! The stream's decoder and audio output on the TV: video frames go to NDL as they are, Opus is
 //! decoded to PCM and fed to the same NDL load, so both play on one clock.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nightjar_core::control::HdrMetadata;
@@ -17,6 +17,78 @@ use crate::logf;
 use crate::ndl::{self, HdrInfo};
 use crate::opus;
 
+/// What a stretch of frames took on their way to the TV, for the statistics: each stage Nightjar
+/// can see, from the host's own report to NDL taking the frame.
+#[derive(Default)]
+pub struct Timing {
+    pub frames: u32,
+    /// The host's capture to send of each frame that reports it, in 1/10 ms.
+    pub host: Vec<u16>,
+    /// The frame's first packet to its last: its transfer over the network.
+    pub arrive_us: u64,
+    pub arrive_max_us: u64,
+    /// The frame complete to its hand-off: Nightjar's queue.
+    pub queue_us: u64,
+    pub queue_max_us: u64,
+    /// The hand-off itself (`NDL_DirectVideoPlay`), which blocks while NDL is full.
+    pub submit_us: u64,
+    pub submit_max_us: u64,
+    pub bytes: u64,
+    pub bytes_max: u64,
+}
+
+/// A stretch of [`Timing`] in milliseconds and kilobytes.
+pub struct Summary {
+    /// The host's capture to send: average and 95th percentile, where the host reports it.
+    pub host: Option<(f32, f32)>,
+    /// A frame's transfer, first packet to last: average and most.
+    pub arrive: (f32, f32),
+    /// Nightjar's queue and the hand-off to NDL together: average and most.
+    pub handoff: (f32, f32),
+    /// The frames' size: average and most.
+    pub kb: (f32, f32),
+}
+
+impl Timing {
+    /// Adds another stretch to this one.
+    pub fn merge(&mut self, other: Timing) {
+        self.frames += other.frames;
+        self.host.extend(other.host);
+        self.arrive_us += other.arrive_us;
+        self.arrive_max_us = self.arrive_max_us.max(other.arrive_max_us);
+        self.queue_us += other.queue_us;
+        self.queue_max_us = self.queue_max_us.max(other.queue_max_us);
+        self.submit_us += other.submit_us;
+        self.submit_max_us = self.submit_max_us.max(other.submit_max_us);
+        self.bytes += other.bytes;
+        self.bytes_max = self.bytes_max.max(other.bytes_max);
+    }
+
+    pub fn summary(&self) -> Option<Summary> {
+        if self.frames == 0 {
+            return None;
+        }
+        let n = self.frames as f32;
+        let ms = |us: u64| us as f32 / 1000.0;
+        let host = (!self.host.is_empty()).then(|| {
+            let mut sorted = self.host.clone();
+            sorted.sort_unstable();
+            let avg = sorted.iter().map(|&v| f32::from(v)).sum::<f32>() / sorted.len() as f32 / 10.0;
+            let p95 = f32::from(sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)]) / 10.0;
+            (avg, p95)
+        });
+        Some(Summary {
+            host,
+            arrive: (ms(self.arrive_us) / n, ms(self.arrive_max_us)),
+            handoff: (
+                ms(self.queue_us + self.submit_us) / n,
+                ms(self.queue_max_us.max(self.submit_max_us)),
+            ),
+            kb: (self.bytes as f32 / 1024.0 / n, self.bytes_max as f32 / 1024.0),
+        })
+    }
+}
+
 /// What the decoder, the audio output and the stream's listener share.
 pub struct MediaShared {
     channels: u8,
@@ -26,8 +98,16 @@ pub struct MediaShared {
     hdr_active: AtomicBool,
     need_idr: AtomicBool,
     pub frames: AtomicU64,
+    /// The control messages the host announced for this stream (launch curtain, Quick Suspend,
+    /// Instant Replay …).
+    pub control_messages: Mutex<Vec<u16>>,
     pub video_errors: AtomicU64,
     pub audio_errors: AtomicU64,
+    /// NDL's render buffer after the last frame, and the most since the statistics last read it;
+    /// -1 while unknown.
+    render_now: AtomicI32,
+    render_max: AtomicI32,
+    timing: Mutex<Timing>,
 }
 
 impl MediaShared {
@@ -40,8 +120,12 @@ impl MediaShared {
             hdr_active: AtomicBool::new(false),
             need_idr: AtomicBool::new(false),
             frames: AtomicU64::new(0),
+            control_messages: Mutex::new(Vec::new()),
             video_errors: AtomicU64::new(0),
             audio_errors: AtomicU64::new(0),
+            render_now: AtomicI32::new(-1),
+            render_max: AtomicI32::new(-1),
+            timing: Mutex::new(Timing::default()),
         })
     }
 
@@ -50,12 +134,32 @@ impl MediaShared {
         *self.error.lock().unwrap_or_else(|p| p.into_inner()) = message;
     }
 
+    /// The pictures waiting in the TV's render buffer: (after the last frame, the most since the
+    /// last call). None where NDL doesn't tell.
+    pub fn take_render_buffer(&self) -> Option<(i32, i32)> {
+        let now = self.render_now.load(Ordering::Relaxed);
+        let most = self.render_max.swap(now, Ordering::Relaxed);
+        (now >= 0).then_some((now, most.max(now)))
+    }
+
+    /// The frames' timings since the last call.
+    pub fn take_timing(&self) -> Timing {
+        std::mem::take(&mut *self.timing.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
     pub fn take_error(&self) -> String {
         std::mem::take(&mut *self.error.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     pub fn codec_name(&self) -> &'static str {
         *self.codec.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn offers(&self, message: u16) -> bool {
+        self.control_messages
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&message)
     }
 
     pub fn hdr_active(&self) -> bool {
@@ -175,9 +279,35 @@ impl VideoDecoder for NdlVideo {
         if self.shared.need_idr.swap(false, Ordering::Relaxed) {
             return DecodeStatus::NeedIdr;
         }
-        match ndl.play_video(frame.data()) {
+        let data = frame.data();
+        let start = nightjar_core::session::now_us();
+        match ndl.play_video(data) {
             Ok(()) => {
+                let end = nightjar_core::session::now_us();
                 self.shared.frames.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut t = self.shared.timing.lock().unwrap_or_else(|p| p.into_inner());
+                    t.frames += 1;
+                    if frame.host_processing_latency > 0 {
+                        t.host.push(frame.host_processing_latency);
+                    }
+                    let arrive = frame.enqueue_time_us.saturating_sub(frame.receive_time_us);
+                    let queue = start.saturating_sub(frame.enqueue_time_us);
+                    let submit = end.saturating_sub(start);
+                    let bytes = data.len() as u64;
+                    t.arrive_us += arrive;
+                    t.arrive_max_us = t.arrive_max_us.max(arrive);
+                    t.queue_us += queue;
+                    t.queue_max_us = t.queue_max_us.max(queue);
+                    t.submit_us += submit;
+                    t.submit_max_us = t.submit_max_us.max(submit);
+                    t.bytes += bytes;
+                    t.bytes_max = t.bytes_max.max(bytes);
+                }
+                if let Some(length) = ndl.render_buffer() {
+                    self.shared.render_now.store(length, Ordering::Relaxed);
+                    self.shared.render_max.fetch_max(length, Ordering::Relaxed);
+                }
                 DecodeStatus::Ok
             }
             Err(e) => {
@@ -189,8 +319,11 @@ impl VideoDecoder for NdlVideo {
         }
     }
 
+    /// A lost frame is recovered with reference frame invalidation (HEVC and AV1, announced in
+    /// `stream.rs`), as Aurora does on the same decoder: the PC sends a frame from an older
+    /// reference instead of a full key frame, 4 to 8 times larger, that stalls the stream.
     fn recovers_with_rfi(&self) -> bool {
-        false
+        true
     }
 
     fn cleanup(&mut self) {

@@ -21,6 +21,8 @@ nightjar-policy = { path = "../policy" }
 nightjar-desktop-ui = { path = "../desktop-ui" }
 nightjar-desktop-config = { path = "../desktop-config" }
 rubylight-protocol = { path = "../core" }
+# The Rubylight native API's types (session, library) the interface shows.
+rubylight-native-api = { path = "../native-api" }
 egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
 egui_glow = { version = "0.37", default-features = false }
 glow = "0.17"

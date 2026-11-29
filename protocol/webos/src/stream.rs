@@ -71,6 +71,10 @@ impl Listener for EventListener {
         let _ = self.events.send(Event::Stage(stage_words(stage)));
     }
 
+    fn host_control_messages(&self, messages: &[u16]) {
+        *self.media.control_messages.lock().unwrap_or_else(|p| p.into_inner()) = messages.to_vec();
+    }
+
     fn stage_failed(&self, stage: Stage, error: i32) {
         logf!("stage {} failed: {error}", stage.name());
     }
@@ -94,9 +98,32 @@ impl Listener for EventListener {
                     high: high_frequency,
                 });
             }
+            ControlEvent::SetMotionEventState {
+                controller,
+                motion_type,
+                report_rate_hz,
+            } => {
+                let _ = self.events.send(Event::Motion {
+                    controller,
+                    kind: motion_type,
+                    rate_hz: report_rate_hz,
+                });
+            }
             ControlEvent::HdrMode { enabled, metadata } => {
                 logf!("host HDR mode: {enabled}");
                 self.media.set_hdr(enabled, metadata);
+            }
+            ControlEvent::LaunchCurtain(state) => {
+                let _ = self.events.send(Event::Curtain(state));
+            }
+            ControlEvent::QuickSuspend(report) => {
+                let _ = self.events.send(Event::Suspend(report));
+            }
+            ControlEvent::StreamDvrState(report) => {
+                let _ = self.events.send(Event::ReplayState(report));
+            }
+            ControlEvent::StreamDvrClip(clip) => {
+                let _ = self.events.send(Event::ReplayClip(clip));
             }
             ControlEvent::ConnectionStatus(status) => {
                 let _ = self.events.send(Event::ConnectionPoor(status == ConnectionStatus::Poor));
@@ -247,6 +274,8 @@ fn connect(
         play_local_audio: settings.play_audio_on_host,
         gamepad_mask: u32::from(request.gamepad_mask),
         persist_gamepads: false,
+        // A host that follows a game's start keeps its desktop behind the curtain until then.
+        launch_curtain: true,
         ..Default::default()
     };
     let target = LaunchTarget {
@@ -308,7 +337,10 @@ fn connect(
         encryption_flags: ENCFLG_AUDIO,
         remote_input_aes_key: ri_key,
         remote_input_aes_iv: iv,
-        video_capabilities: 0,
+        // HEVC and AV1 recover a lost frame with reference frame invalidation, not a key frame
+        // (as Aurora does on the same NDL decoder); H.264 keeps key frames, as on the desktop.
+        video_capabilities: CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
+            | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1,
         audio_capabilities: 0,
         ..Default::default()
     };
