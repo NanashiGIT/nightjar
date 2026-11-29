@@ -92,14 +92,14 @@ impl Gfx {
     }
 
     /// Draws one frame with `events` as its input. `transparent` clears the window so the video
-    /// plane shows through.
+    /// plane shows through. Returns the text field that has focus after it and where it is.
     pub fn frame(
         &mut self,
         sdl: &Sdl,
         transparent: bool,
         events: Vec<egui::Event>,
         mut draw: impl FnMut(&mut egui::Ui),
-    ) {
+    ) -> Option<(egui::Id, Rect)> {
         let (w, h) = self.drawable_size(sdl);
         let native = h as f32 / CANVAS_HEIGHT;
         let ppp = native * self.egui.zoom_factor();
@@ -137,6 +137,9 @@ impl Gfx {
         );
         // SAFETY: the window owns the current context.
         unsafe { (sdl.gl_swap_window)(self.window) };
+        // A focused text field reports where its text goes (egui's IME output).
+        let ime = output.platform_output.ime?;
+        Some((self.egui.memory(|m| m.focused())?, ime.rect))
     }
 
     pub fn destroy(&mut self, sdl: &Sdl) {

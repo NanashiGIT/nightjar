@@ -35,6 +35,7 @@ pub const APP_DID_ENTER_FOREGROUND: u32 = 0x106;
 pub const WINDOWEVENT: u32 = 0x200;
 pub const KEYDOWN: u32 = 0x300;
 pub const KEYUP: u32 = 0x301;
+pub const TEXTINPUT: u32 = 0x303;
 pub const MOUSEMOTION: u32 = 0x400;
 pub const MOUSEBUTTONDOWN: u32 = 0x401;
 pub const MOUSEBUTTONUP: u32 = 0x402;
@@ -123,6 +124,13 @@ impl Event {
             modifiers: u16::from_ne_bytes([self.bytes[24], self.bytes[25]]),
             repeat: self.bytes[13] != 0,
         }
+    }
+
+    /// `SDL_TextInputEvent`'s text: up to 31 bytes of UTF-8, NUL-terminated.
+    pub fn text(&self) -> String {
+        let text = &self.bytes[12..44];
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        String::from_utf8_lossy(&text[..end]).into_owned()
     }
 
     /// `SDL_WindowEvent`'s data1 and data2 (a new size).
@@ -274,6 +282,10 @@ sdl_api! {
         game_controller_set_sensor_enabled = b"SDL_GameControllerSetSensorEnabled\0": fn(*mut GameController, c_int, c_int) -> c_int;
         game_controller_get_num_touchpads = b"SDL_GameControllerGetNumTouchpads\0": fn(*mut GameController) -> c_int;
         webos_cursor_visibility = b"SDL_webOSCursorVisibility\0": fn(c_int) -> c_int;
+        has_screen_keyboard_support = b"SDL_HasScreenKeyboardSupport\0": fn() -> c_int;
+        start_text_input = b"SDL_StartTextInput\0": fn();
+        stop_text_input = b"SDL_StopTextInput\0": fn();
+        is_text_input_active = b"SDL_IsTextInputActive\0": fn() -> c_int;
     }
 }
 
@@ -342,6 +354,38 @@ impl Sdl {
             // SAFETY: SDL_webOSCursorVisibility(SDL_bool) on the main thread.
             unsafe { f(0) };
         }
+    }
+
+    /// Whether the TV can show its on-screen keyboard (SDL-webOS's webOS text model).
+    pub fn has_screen_keyboard(&self) -> bool {
+        // SAFETY: SDL_HasScreenKeyboardSupport() on the main thread after SDL_Init.
+        self.has_screen_keyboard_support.is_some_and(|f| unsafe { f() } != 0)
+            && self.start_text_input.is_some()
+            && self.stop_text_input.is_some()
+            && self.is_text_input_active.is_some()
+    }
+
+    /// Shows the TV's keyboard: SDL_StartTextInput activates the webOS text model, whose typing
+    /// arrives as SDL_TEXTINPUT.
+    pub fn start_text(&self) {
+        if let Some(f) = self.start_text_input {
+            // SAFETY: SDL_StartTextInput() on the main thread.
+            unsafe { f() };
+        }
+    }
+
+    /// Hides the TV's keyboard and stops SDL_TEXTINPUT.
+    pub fn stop_text(&self) {
+        if let Some(f) = self.stop_text_input {
+            // SAFETY: SDL_StopTextInput() on the main thread; SDL-webOS checks its text model.
+            unsafe { f() };
+        }
+    }
+
+    /// False once the TV's keyboard was closed on the TV (its panel turns text input off).
+    pub fn text_active(&self) -> bool {
+        // SAFETY: SDL_IsTextInputActive() on the main thread.
+        self.is_text_input_active.is_some_and(|f| unsafe { f() } != 0)
     }
 
     pub fn poll(&self) -> Option<Event> {

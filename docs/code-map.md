@@ -92,7 +92,7 @@ A native app for LG TVs on webOS 5 and later, built for the TV's 32-bit ARM user
 | Part | Where (`protocol/webos/src/`) |
 | --- | --- |
 | Entry, main loop | `main.rs` (SDL-webOS hints, NDL start), `app.rs` (the desktop interface `nightjar_desktop_ui::ui::Launcher` with `tv` set, which leaves out the desktop-only settings listed in `desktop-ui/src/ui/settings/tv.rs`, fed with the TV's PCs and covers, its `Command`s carried out, remote and controller input as egui keys, the Control Center over a stream) |
-| Window and drawing | `gfx.rs` (OpenGL ES 2 window, egui_glow; cleared transparent over a stream so the video plane shows) |
+| Window and drawing | `gfx.rs` (OpenGL ES 2 window, egui_glow; cleared transparent over a stream so the video plane shows), `keyboard.rs` (the TV's on-screen keyboard for text fields, through SDL-webOS's text input) |
 | TV libraries | `sdl.rs` (SDL2 opened at run time: the packaged SDL-webOS 2.30.12 in `lib/backports/`, else the TV's), `ndl.rs` (NDL DirectMedia v2), `opus.rs` (libopus) |
 | PCs | `hosts.rs` (`HostManager`, mDNS, pairing, app lists, covers, Wake-on-LAN, the native API's reads), `power.rs` (sleep, restart, shut down, host update over `nightjar_core::hosts::power`) |
 | Stream | `stream.rs` (launch and `Session::start`), `media.rs` (the `VideoDecoder` and `AudioRenderer` on NDL), `input.rs` (keys, pointer), `pads.rs` (controllers through `gamepad_types::Mapping` and the Controller settings), `extras.rs` (Quick Suspend, Instant Replay, the PC's sound switches), `guests.rs` (the Guests page) |

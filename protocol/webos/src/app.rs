@@ -37,6 +37,7 @@ use nightjar_policy::http::{App as HostApp, ServerInfo};
 
 use crate::hosts::Hosts;
 use crate::input::{self, Nav};
+use crate::keyboard::Keyboard;
 use crate::pads::{Action as PadAction, Pads};
 use crate::logf;
 use crate::sdl::{self, Event as SdlEvent, Sdl};
@@ -200,6 +201,8 @@ pub struct App<'a> {
     pads_view: PadsView,
     multichannel: bool,
     pads: Pads,
+    /// The TV's on-screen keyboard for text fields.
+    keyboard: Keyboard,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     /// Input for the next egui frame.
@@ -258,6 +261,7 @@ impl<'a> App<'a> {
             pads_view: PadsView::default(),
             multichannel,
             pads: Pads::default(),
+            keyboard: Keyboard::default(),
             tx,
             rx,
             input: Vec::new(),
@@ -503,6 +507,7 @@ impl<'a> App<'a> {
 
     pub fn sdl_event(&mut self, e: &SdlEvent) {
         self.trace(e);
+        let key_text = self.keyboard.take_pending();
         match e.kind() {
             sdl::QUIT | sdl::APP_TERMINATING => self.quit = true,
             sdl::APP_WILL_ENTER_BACKGROUND => self.went_to_background(),
@@ -525,6 +530,7 @@ impl<'a> App<'a> {
                 _ => self.dirty = true,
             },
             sdl::KEYDOWN | sdl::KEYUP => self.key(e.kind() == sdl::KEYDOWN, e.key()),
+            sdl::TEXTINPUT => self.text_input(e.text(), key_text),
             sdl::MOUSEMOTION => {
                 let (x, y, _, _) = e.motion();
                 if self.streaming_input() {
@@ -557,6 +563,9 @@ impl<'a> App<'a> {
                         _ => PointerButton::Primary,
                     };
                     let pos = self.point(x, y);
+                    if !down {
+                        self.keyboard.clicked(pos);
+                    }
                     self.input.push(egui::Event::PointerButton {
                         pos,
                         button,
@@ -723,20 +732,24 @@ impl<'a> App<'a> {
             return;
         }
         self.input_source = InputSource::Keyboard;
-        let nav = input::nav_for_key(&key);
+        let mut nav = input::nav_for_key(&key);
         // A held Back must not close what its first press opened.
         if key.repeat && matches!(nav, Some(Nav::Back)) {
             return;
         }
+        // In a text field a keyboard's Space types a space rather than choosing.
+        if nav == Some(Nav::Ok) && key.keycode == 0x20 && self.keyboard.typing() {
+            nav = None;
+        }
         match nav {
             Some(Nav::Digit(d)) => {
                 if down {
-                    self.input.push(egui::Event::Text(char::from(b'0' + d).to_string()));
+                    self.key_text(char::from(b'0' + d).to_string());
                 }
             }
             Some(Nav::Dot) => {
                 if down {
-                    self.input.push(egui::Event::Text(".".into()));
+                    self.key_text(".".into());
                 }
             }
             Some(nav) => {
@@ -745,6 +758,17 @@ impl<'a> App<'a> {
                 };
                 if matches!(nav, Nav::Up | Nav::Down | Nav::Left | Nav::Right) {
                     self.sdl.hide_pointer();
+                    self.keyboard.arrowed();
+                }
+                if nav == Nav::Ok && !self.overlay.open {
+                    // OK on a text field opens the TV's keyboard; its release stays here too.
+                    if down && !key.repeat && self.keyboard.open_on_ok(self.sdl) {
+                        self.dirty = true;
+                        return;
+                    }
+                    if !down && self.keyboard.take_ok_release() {
+                        return;
+                    }
                 }
                 if down {
                     if self.overlay.open && nav == Nav::Back {
@@ -768,14 +792,40 @@ impl<'a> App<'a> {
                     if key.modifiers & sdl::KMOD_SHIFT != 0 {
                         c = c.to_ascii_uppercase();
                     }
-                    self.input.push(egui::Event::Text(c.to_string()));
+                    self.key_text(c.to_string());
                 }
             }
         }
         self.dirty = true;
     }
 
+    /// Text a key press gives, until SDL's own text for the same press replaces it.
+    fn key_text(&mut self, text: String) {
+        self.keyboard.key_text(self.input.len());
+        self.input.push(egui::Event::Text(text));
+    }
+
+    /// Text from the TV's keyboard, or SDL's text for the key press just handled (with the
+    /// keyboard layout and Shift applied), which replaces that press's own.
+    fn text_input(&mut self, text: String, key_text: Option<usize>) {
+        if self.streaming_input() {
+            return;
+        }
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        match key_text.and_then(|at| self.input.get_mut(at)) {
+            Some(egui::Event::Text(own)) => *own = text,
+            _ => self.input.push(egui::Event::Text(text)),
+        }
+        self.dirty = true;
+    }
+
     fn nav(&mut self, key: Key) {
+        if matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight) {
+            self.keyboard.arrowed();
+        }
         if self.overlay.open && key == Key::Escape {
             self.menu_back();
             return;
@@ -2024,7 +2074,8 @@ impl<'a> App<'a> {
     }
 
     /// Carries out what the last frame's interface asked for.
-    pub fn after_frame(&mut self) {
+    pub fn after_frame(&mut self, text_field: Option<(egui::Id, egui::Rect)>) {
+        self.keyboard.after_frame(self.sdl, text_field);
         for command in std::mem::take(&mut self.commands) {
             self.command(command);
         }
