@@ -8,6 +8,7 @@ mod gfx;
 mod guests;
 mod hosts;
 mod input;
+mod keyboard;
 mod log;
 mod media;
 mod ndl;
@@ -118,8 +119,8 @@ fn run() -> i32 {
         if app.needs_frame() {
             let transparent = app.transparent();
             let events = app.take_input();
-            gfx.frame(&sdl, transparent, events, |ui| app.draw(ui));
-            app.after_frame();
+            let text_field = gfx.frame(&sdl, transparent, events, |ui| app.draw(ui));
+            app.after_frame(text_field);
         }
     }
     logf!("exiting");
