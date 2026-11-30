@@ -83,7 +83,15 @@ impl Gfx {
         (w.max(1) as u32, h.max(1) as u32)
     }
 
-    /// The window's size in the coordinates of SDL's pointer events.
+    /// The size the pointer's positions are measured against: the drawable's pixels, which the
+    /// interface already maps the pointer by (its clicks land), and which the window's own size
+    /// (`SDL_GetWindowSize`) need not equal.
+    pub fn pointer_area(&self, sdl: &Sdl) -> (i32, i32) {
+        let (w, h) = self.drawable_size(sdl);
+        (w as i32, h as i32)
+    }
+
+    /// The window's size as SDL reports it, for the log.
     pub fn window_size(&self, sdl: &Sdl) -> (i32, i32) {
         let (mut w, mut h): (c_int, c_int) = (0, 0);
         // SAFETY: a live window and two writable ints.

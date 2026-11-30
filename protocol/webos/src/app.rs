@@ -214,6 +214,7 @@ pub struct App<'a> {
     /// The PC and game of the running stream, for Reconnect.
     running_launch: Option<(u64, i32, bool)>,
     overlay: Overlay,
+    /// The size the pointer's positions are measured against, as the PC is told.
     window: (i32, i32),
     /// Points per pixel of the last frame, to place the pointer.
     points_per_pixel: f32,
@@ -287,6 +288,9 @@ impl<'a> App<'a> {
         Ok(app)
     }
 
+    /// The size the pointer's positions are measured against ([`Gfx::pointer_area`]).
+    ///
+    /// [`Gfx::pointer_area`]: crate::gfx::Gfx::pointer_area
     pub fn set_window(&mut self, size: (i32, i32)) {
         self.window = size;
     }
@@ -520,13 +524,7 @@ impl<'a> App<'a> {
             sdl::WINDOWEVENT => match e.window_event() {
                 sdl::WINDOWEVENT_HIDDEN | sdl::WINDOWEVENT_MINIMIZED => self.went_to_background(),
                 sdl::WINDOWEVENT_CLOSE => self.quit = true,
-                sdl::WINDOWEVENT_SIZE_CHANGED => {
-                    let (w, h) = e.window_size();
-                    if w > 0 && h > 0 {
-                        self.window = (w, h);
-                    }
-                    self.dirty = true;
-                }
+                sdl::WINDOWEVENT_SIZE_CHANGED => self.dirty = true,
                 _ => self.dirty = true,
             },
             sdl::KEYDOWN | sdl::KEYUP => self.key(e.kind() == sdl::KEYDOWN, e.key()),

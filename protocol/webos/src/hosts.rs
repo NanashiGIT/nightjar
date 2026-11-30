@@ -2,7 +2,7 @@
 //! and pairing Android uses), with mDNS discovery and the slow requests (pairing, app lists,
 //! quitting, waking) on worker threads that report back as [`Event`]s.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,8 @@ pub struct Hosts {
     events: Sender<Event>,
     _mdns: Option<mdns_sd::ServiceDaemon>,
     adding: Arc<Mutex<HashSet<String>>>,
+    /// The PCs being read again on a worker, and whether another read was asked for meanwhile.
+    refreshing: Arc<Mutex<HashMap<String, bool>>>,
     covers: Sender<CoverJob>,
 }
 
@@ -70,6 +72,7 @@ impl Hosts {
             events,
             _mdns: None,
             adding: Arc::new(Mutex::new(HashSet::new())),
+            refreshing: Arc::new(Mutex::new(HashMap::new())),
             covers,
         };
         hosts._mdns = hosts.start_discovery();
@@ -119,8 +122,33 @@ impl Hosts {
         self.reach(uuid).map(|r| r.address)
     }
 
+    /// Reads a PC again on a worker: one that is off waits out its connection timeouts there,
+    /// not on the interface, which reads every PC when the app comes back to the foreground. A
+    /// read asked for while one runs follows it once.
     pub fn refresh(&self, uuid: &str) {
-        self.manager.poll_host(uuid, true);
+        {
+            let mut busy = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(again) = busy.get_mut(uuid) {
+                *again = true;
+                return;
+            }
+            busy.insert(uuid.to_owned(), false);
+        }
+        let manager = self.manager.clone();
+        let refreshing = Arc::clone(&self.refreshing);
+        let uuid = uuid.to_owned();
+        std::thread::spawn(move || {
+            loop {
+                manager.poll_host(&uuid, true);
+                let mut busy = refreshing.lock().unwrap_or_else(|e| e.into_inner());
+                if busy.get(&uuid) == Some(&true) {
+                    busy.insert(uuid.clone(), false);
+                    continue;
+                }
+                busy.remove(&uuid);
+                break;
+            }
+        });
     }
 
     fn start_discovery(&self) -> Option<mdns_sd::ServiceDaemon> {

@@ -53,10 +53,11 @@ Nightjar writes `nightjar.log` (and `nightjar.log.1` from the run before) to its
 
 - **Usual location:** `/media/developer/temp/nightjar/`. Open it in Dev Manager's **Files**. This folder is kept across restarts and reinstalls.
 - **Fallback:** if the TV doesn't let the app write there, the log goes to the next writable folder. The log's first lines list the folders it couldn't use.
-- **What the log shows:** the first input events (to diagnose remote keys), each stream's start, and any decoder errors. Covers are cached in its `covers/` folder.
+- **What the log shows:** each part of the app's start (`start:` lines), the first input events (to diagnose remote keys), each stream's start, and any decoder errors. Covers are cached in its `covers/` folder.
 
 - **The app closes right after it starts (webOS 24 and later):** a firmware update can leave Developer Mode's jail without its settings. Turn Developer Mode off, restart the TV and turn it on again.
 - **It worked before a webOS update and now hangs:** reinstall the `.ipk`.
+- **The app takes long to start:** the time between two `start:` lines in `nightjar.log` shows which part waits; SDL's start waits for the TV's own services. A PC that is off no longer holds up the interface: it is read on a worker.
 - **No PCs appear:** add the PC by its address. Discovery needs mDNS, which some networks block.
 - **"No video arrived from the PC":** the PC's firewall must let the stream's UDP ports 47998–48010 through.
 - **The picture stutters or blocks up:** turn on **Statistics**, then lower Bitrate or Resolution. A wired connection helps most at 4K and 120 fps.

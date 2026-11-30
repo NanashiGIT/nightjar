@@ -64,18 +64,26 @@ fn run() -> i32 {
     ] {
         sdl.hint(name, value);
     }
+    // Each part of the start is logged on its own, so a slow one shows in nightjar.log: SDL-webOS
+    // asks TV services for the panel, the app and the pointer and waits for each answer.
     // SAFETY: SDL_Init on the main thread before any other SDL call.
-    let rc = unsafe {
-        (sdl.init)(sdl::INIT_VIDEO | sdl::INIT_EVENTS | sdl::INIT_JOYSTICK | sdl::INIT_GAMECONTROLLER)
-    };
-    if rc != 0 {
+    if unsafe { (sdl.init)(sdl::INIT_VIDEO | sdl::INIT_EVENTS) } != 0 {
         logf!("SDL_Init failed: {}", sdl.error());
         return 1;
     }
+    logf!("start: SDL video ready");
+    // SAFETY: as above, after SDL_Init.
+    if unsafe { (sdl.init_subsystem)(sdl::INIT_JOYSTICK | sdl::INIT_GAMECONTROLLER) } != 0 {
+        logf!("controllers could not start: {}", sdl.error());
+    }
+    logf!("start: SDL controllers ready");
     // NDL starts once SDL's video is up and before the window, in moonlight-tv's order with this
     // same SDL-webOS: NDL drives the video plane through the SDL it links, and started before
     // SDL_Init it refuses every load later ("player is not loaded").
-    let multichannel = match ndl::ndl().and_then(|n| n.init(APP_ID).map(|()| n)) {
+    let multichannel = match ndl::ndl().and_then(|n| {
+        logf!("start: NDL library loaded");
+        n.init(APP_ID).map(|()| n)
+    }) {
         Ok(n) => n.multichannel(),
         Err(e) => {
             logf!("{e}");
@@ -94,6 +102,9 @@ fn run() -> i32 {
             return 1;
         }
     };
+    let (w, h) = gfx.window_size(&sdl);
+    let (dw, dh) = gfx.pointer_area(&sdl);
+    logf!("start: window {w}x{h}, drawing {dw}x{dh}");
     let mut app = match app::App::new(&sdl, multichannel, gfx.egui.clone()) {
         Ok(app) => app,
         Err(e) => {
@@ -104,7 +115,8 @@ fn run() -> i32 {
             return 1;
         }
     };
-    app.set_window(gfx.window_size(&sdl));
+    logf!("start: PC list open");
+    let mut drawn = false;
     while !app.quit {
         if let Some(event) = sdl.wait(app.wait_ms()) {
             app.sdl_event(&event);
@@ -116,11 +128,16 @@ fn run() -> i32 {
         if app.quit {
             break;
         }
+        app.set_window(gfx.pointer_area(&sdl));
         if app.needs_frame() {
             let transparent = app.transparent();
             let events = app.take_input();
             let text_field = gfx.frame(&sdl, transparent, events, |ui| app.draw(ui));
             app.after_frame(text_field);
+            if !drawn {
+                drawn = true;
+                logf!("start: first frame drawn");
+            }
         }
     }
     logf!("exiting");
