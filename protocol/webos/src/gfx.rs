@@ -91,14 +91,6 @@ impl Gfx {
         (w as i32, h as i32)
     }
 
-    /// The window's size as SDL reports it, for the log.
-    pub fn window_size(&self, sdl: &Sdl) -> (i32, i32) {
-        let (mut w, mut h): (c_int, c_int) = (0, 0);
-        // SAFETY: a live window and two writable ints.
-        unsafe { (sdl.get_window_size)(self.window, &mut w, &mut h) };
-        (w.max(1), h.max(1))
-    }
-
     /// Draws one frame with `events` as its input. `transparent` clears the window so the video
     /// plane shows through. Returns the text field that has focus after it and where it is.
     pub fn frame(

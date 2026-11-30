@@ -7,7 +7,6 @@
 //! focused (Add a PC). It closes when the field loses focus; closed on the TV with Back, OK on the
 //! field opens it again.
 
-use crate::logf;
 use crate::sdl::Sdl;
 
 #[derive(Default)]
@@ -25,8 +24,6 @@ pub struct Keyboard {
     /// Where a key's own text sits in the frame's input, until SDL's text for the same press
     /// replaces it (SDL's knows the layout and Shift; the key's covers keys SDL gives none for).
     pending: Option<usize>,
-    /// Logged that the TV has no keyboard to show.
-    told: bool,
 }
 
 impl Keyboard {
@@ -59,15 +56,10 @@ impl Keyboard {
 
     fn open(&mut self, sdl: &Sdl) -> bool {
         if !sdl.has_screen_keyboard() {
-            if !self.told {
-                self.told = true;
-                logf!("keyboard: this SDL shows no on-screen keyboard");
-            }
             return false;
         }
         sdl.start_text();
         self.shown = true;
-        logf!("keyboard: shown");
         true
     }
 
@@ -78,13 +70,11 @@ impl Keyboard {
         // Back on the TV closes the keyboard and turns SDL's text input off.
         if self.shown && !sdl.text_active() {
             self.shown = false;
-            logf!("keyboard: closed on the TV");
         }
         match field {
             None if self.shown => {
                 sdl.stop_text();
                 self.shown = false;
-                logf!("keyboard: hidden, the text field lost focus");
             }
             Some(_) if !self.shown && ((field != self.field && !self.arrowed) || clicked) => {
                 self.open(sdl);
