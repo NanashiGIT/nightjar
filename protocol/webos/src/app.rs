@@ -133,11 +133,6 @@ struct Overlay {
     /// The bitrate before the Doctor's step down, for its Undo.
     doctor_undo_kbps: Option<u32>,
     health_drops: u64,
-    /// Seconds of statistics taken, for the log's line every 30 s.
-    stats_seconds: u64,
-    /// The frames' timings since the log's last line, and the loss counters it last wrote.
-    log_timing: crate::media::Timing,
-    logged_losses: (u64, u64, u64),
     /// The launch curtain while it is down: the PC's desktop stays hidden until the game is in front.
     curtain: Option<nightjar_policy::launch_curtain::Curtain>,
     /// The host lifts its own curtain when told (`dismiss_launch_curtain`).
@@ -170,9 +165,6 @@ impl Default for Overlay {
             started: Instant::now(),
             doctor_undo_kbps: None,
             health_drops: 0,
-            stats_seconds: 0,
-            log_timing: crate::media::Timing::default(),
-            logged_losses: (0, 0, 0),
             curtain: None,
             curtain_native: false,
             suspend: crate::extras::QuickSuspend::default(),
@@ -219,7 +211,6 @@ pub struct App<'a> {
     /// Points per pixel of the last frame, to place the pointer.
     points_per_pixel: f32,
     input_source: InputSource,
-    events_logged: u32,
     pub quit: bool,
     dirty: bool,
     last_overlay_draw: Instant,
@@ -237,7 +228,6 @@ impl<'a> App<'a> {
         let mut settings: Settings = store.settings();
         if first_start {
             settings.ui_zoom = crate::settings::tv_zoom_percent();
-            logf!("first start: interface size {} %", settings.ui_zoom);
             let _ = store.save_settings(&settings);
         }
         let mut launcher = Launcher::new(settings, store.profiles(), store.shortcuts(), TV_DISPLAY);
@@ -275,7 +265,6 @@ impl<'a> App<'a> {
             window: (1920, 1080),
             points_per_pixel: 1.0,
             input_source: InputSource::Keyboard,
-            events_logged: 0,
             quit: false,
             dirty: true,
             last_overlay_draw: Instant::now(),
@@ -446,32 +435,6 @@ impl<'a> App<'a> {
 
     // ---------------------------------------------------------------- input
 
-    fn trace(&mut self, e: &SdlEvent) {
-        if self.events_logged >= 300 {
-            return;
-        }
-        let text = match e.kind() {
-            sdl::KEYDOWN | sdl::KEYUP => {
-                let k = e.key();
-                format!(
-                    "key {} sc={} kc=0x{:x}{}",
-                    if e.kind() == sdl::KEYDOWN { "down" } else { "up" },
-                    k.scancode,
-                    k.keycode,
-                    if k.repeat { " repeat" } else { "" }
-                )
-            }
-            sdl::CONTROLLERBUTTONDOWN => format!("pad button {}", e.controller_button()),
-            sdl::MOUSEBUTTONDOWN => {
-                let (b, x, y) = e.mouse_button();
-                format!("click b{b} at {x},{y}")
-            }
-            _ => return,
-        };
-        self.events_logged += 1;
-        logf!("input: {text}");
-    }
-
     fn egui_key(&mut self, key: Key, pressed: bool, repeat: bool) {
         self.input.push(egui::Event::Key {
             key,
@@ -510,7 +473,6 @@ impl<'a> App<'a> {
     }
 
     pub fn sdl_event(&mut self, e: &SdlEvent) {
-        self.trace(e);
         let key_text = self.keyboard.take_pending();
         match e.kind() {
             sdl::QUIT | sdl::APP_TERMINATING => self.quit = true,
@@ -1035,10 +997,7 @@ impl<'a> App<'a> {
             | Command::PinPassed
             | Command::PinCancelled => {}
             Command::OpenWebUi(url) => self.launcher.message("Open on another device", url),
-            other => {
-                logf!("command not on the TV: {:?}", std::mem::discriminant(&other));
-                self.unavailable();
-            }
+            _ => self.unavailable(),
         }
     }
 
@@ -1719,7 +1678,6 @@ impl<'a> App<'a> {
                 }
                 let mut curtain = nightjar_policy::launch_curtain::Curtain::new(Instant::now());
                 if curtain.offered(curtain_offered).is_none() {
-                    logf!("launch curtain: down until the game is in front");
                     self.overlay.curtain = Some(curtain);
                 }
                 self.running = Some(*running);
@@ -1871,7 +1829,6 @@ impl<'a> App<'a> {
             return;
         };
         self.overlay.curtain = None;
-        logf!("launch curtain: lifted, {lift:?}");
         if let Some(words) = lift.notice() {
             let text = match lift.reason() {
                 Some(reason) => format!("{} {reason}", words.en),
@@ -1914,39 +1871,9 @@ impl<'a> App<'a> {
         let frame_ms = 1000.0 / running.fps.max(1) as f32;
         let tv_buffer = running.media.take_render_buffer();
         let waiting = stats.decode_queue_len as f32 + tv_buffer.map_or(0.0, |(_, most)| most as f32);
-        // Each stage a frame passes that Nightjar can see, this second and for the log's line.
-        let second = running.media.take_timing();
-        let summary = second.summary();
-        self.overlay.log_timing.merge(second);
+        // Each stage a frame passes that Nightjar can see, this second.
+        let summary = running.media.take_timing().summary();
         let rtt_ms = stats.rtt.map(|(rtt, _)| rtt.as_secs_f32() * 1000.0);
-        let losses = (stats.video.frame_drops, stats.video.packets_recovered, stats.frames_need_idr);
-        self.overlay.stats_seconds += 1;
-        // Every 30 s, once frames arrive (before the first, NDL has nothing to tell).
-        if self.overlay.stats_seconds % 30 == 0 && decoded > 0 {
-            let log = std::mem::take(&mut self.overlay.log_timing);
-            let tv = match tv_buffer {
-                Some((now, most)) => format!("{now} frames (most {most})"),
-                None => "not reported".to_owned(),
-            };
-            let (lost, recovered, idr) = self.overlay.logged_losses;
-            if let Some(t) = log.summary() {
-                logf!(
-                    "video 30 s: host {}, transfer {:.1} ms (most {:.1}), Nightjar {:.2} ms (most {:.1}), TV buffer {tv}, round trip {}, frames {:.0} KB (most {:.0}), {rx_fps:.1} fps in, {dec_fps:.1} out, lost {} recovered {} key frames asked {}",
-                    t.host.map_or_else(|| "–".to_owned(), |(avg, p95)| format!("{avg:.1} ms (p95 {p95:.1})")),
-                    t.arrive.0,
-                    t.arrive.1,
-                    t.handoff.0,
-                    t.handoff.1,
-                    rtt_ms.map_or_else(|| "–".to_owned(), |ms| format!("{ms:.0} ms")),
-                    t.kb.0,
-                    t.kb.1,
-                    losses.0.saturating_sub(lost),
-                    losses.1.saturating_sub(recovered),
-                    losses.2.saturating_sub(idr),
-                );
-            }
-            self.overlay.logged_losses = losses;
-        }
         let sample = nightjar_policy::stats::Stats {
             now_ms: self.overlay.started.elapsed().as_millis() as u64,
             recent_video: rx_fps > 0.5,

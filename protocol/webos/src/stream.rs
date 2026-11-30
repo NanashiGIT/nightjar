@@ -397,10 +397,6 @@ fn connect(
     };
     let runtime_bitrate = info.capabilities.has(Feature::RuntimeBitrate);
     let one_byte_commands = info.capabilities.family() == nightjar_core::http::Family::Rubylight;
-    logf!(
-        "stream extras: runtime bitrate {runtime_bitrate}, {} PC commands",
-        server_commands.len()
-    );
     Ok(Running {
         session,
         uuid: request.uuid,

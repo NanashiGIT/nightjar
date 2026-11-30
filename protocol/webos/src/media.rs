@@ -50,20 +50,6 @@ pub struct Summary {
 }
 
 impl Timing {
-    /// Adds another stretch to this one.
-    pub fn merge(&mut self, other: Timing) {
-        self.frames += other.frames;
-        self.host.extend(other.host);
-        self.arrive_us += other.arrive_us;
-        self.arrive_max_us = self.arrive_max_us.max(other.arrive_max_us);
-        self.queue_us += other.queue_us;
-        self.queue_max_us = self.queue_max_us.max(other.queue_max_us);
-        self.submit_us += other.submit_us;
-        self.submit_max_us = self.submit_max_us.max(other.submit_max_us);
-        self.bytes += other.bytes;
-        self.bytes_max = self.bytes_max.max(other.bytes_max);
-    }
-
     pub fn summary(&self) -> Option<Summary> {
         if self.frames == 0 {
             return None;

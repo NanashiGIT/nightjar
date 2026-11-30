@@ -242,13 +242,11 @@ macro_rules! sdl_api {
 sdl_api! {
     required {
         init = b"SDL_Init\0": fn(u32) -> c_int;
-        init_subsystem = b"SDL_InitSubSystem\0": fn(u32) -> c_int;
         quit = b"SDL_Quit\0": fn();
         get_error = b"SDL_GetError\0": fn() -> *const c_char;
         set_hint = b"SDL_SetHint\0": fn(*const c_char, *const c_char) -> c_int;
         create_window = b"SDL_CreateWindow\0": fn(*const c_char, c_int, c_int, c_int, c_int, u32) -> *mut Window;
         destroy_window = b"SDL_DestroyWindow\0": fn(*mut Window);
-        get_window_size = b"SDL_GetWindowSize\0": fn(*mut Window, *mut c_int, *mut c_int);
         gl_get_drawable_size = b"SDL_GL_GetDrawableSize\0": fn(*mut Window, *mut c_int, *mut c_int);
         gl_set_attribute = b"SDL_GL_SetAttribute\0": fn(c_int, c_int) -> c_int;
         gl_create_context = b"SDL_GL_CreateContext\0": fn(*mut Window) -> *mut GlContext;

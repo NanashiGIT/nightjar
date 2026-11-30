@@ -135,15 +135,8 @@ static MODE_STEREO: &CStr = c"stereo";
 static MODE_MONO: &CStr = c"mono";
 static MODE_6CH: &CStr = c"6-channel";
 
-extern "C" fn load_callback(kind: c_int, value: i64, text: *const c_char) {
-    let text = if text.is_null() {
-        String::new()
-    } else {
-        // SAFETY: NDL passes a NUL-terminated string or null.
-        unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
-    };
-    logf!("ndl: event 0x{kind:x} ({value}) {text}");
-}
+/// NDL's load takes a callback for its player's events; Nightjar acts on none of them.
+extern "C" fn load_callback(_kind: c_int, _value: i64, _text: *const c_char) {}
 
 /// The TV's NDL, opened once; `Err` on a device or firmware without it.
 pub fn ndl() -> Result<&'static Ndl, String> {
@@ -239,7 +232,6 @@ impl Ndl {
             return Err(format!("NDL could not start: {}", self.error()));
         }
         state.initialized = true;
-        logf!("ndl: initialised for {:?}", state.app_id);
         Ok(())
     }
 
@@ -257,7 +249,6 @@ impl Ndl {
                 return false;
             }
         }
-        logf!("ndl: restarted");
         true
     }
 
@@ -272,7 +263,6 @@ impl Ndl {
         let mut supported: c_int = 0;
         // SAFETY: a writable int.
         let ok = unsafe { query(&mut supported) } == 0;
-        logf!("ndl: multichannel PCM support {supported}");
         ok && supported == 3
     }
 
@@ -316,8 +306,8 @@ impl Ndl {
         // SAFETY: `info` is a complete DataInfo; the strings are 'static.
         let mut rc = unsafe { (self.api.load)(&mut info, Some(load_callback)) };
         if rc != 0 {
-            let first = self.error();
-            logf!("ndl: load refused ({first}); restarting NDL and trying once more");
+            // NDL can refuse a load ("player is not loaded", as at the first stream); a
+            // restarted NDL takes it.
             if self.restart(state) {
                 // SAFETY: as above.
                 rc = unsafe { (self.api.load)(&mut info, Some(load_callback)) };
@@ -328,13 +318,6 @@ impl Ndl {
         }
         state.loaded = true;
         state.loaded_at = Instant::now();
-        logf!(
-            "ndl: loaded {}x{} codec {} with {} channels",
-            state.video.width,
-            state.video.height,
-            state.video.kind,
-            state.channels
-        );
         // Prime the audio pipeline with one silent sample frame, as ss4s does.
         let mut silence = vec![0u8; usize::from(state.channels) * 2];
         // SAFETY: a buffer of the stated size.
@@ -410,8 +393,9 @@ impl Ndl {
         match (hdr, self.api.set_hdr_info) {
             (Some(info), Some(set)) => {
                 // SAFETY: after a load.
-                let rc = unsafe { set(info) };
-                logf!("ndl: HDR info set ({rc})");
+                if unsafe { set(info) } != 0 {
+                    logf!("ndl: the TV refused the HDR metadata: {}", self.error());
+                }
             }
             (None, _) if had => {
                 if let Err(e) = self.reload(&mut state) {
@@ -429,7 +413,6 @@ impl Ndl {
             // SAFETY: plain call.
             unsafe { (self.api.unload)() };
             state.loaded = false;
-            logf!("ndl: unloaded");
         }
     }
 }
