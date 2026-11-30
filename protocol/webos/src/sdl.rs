@@ -133,11 +133,6 @@ impl Event {
         String::from_utf8_lossy(&text[..end]).into_owned()
     }
 
-    /// `SDL_WindowEvent`'s data1 and data2 (a new size).
-    pub fn window_size(&self) -> (i32, i32) {
-        (self.i32_at(16), self.i32_at(20))
-    }
-
     /// `SDL_WindowEvent`'s event id.
     pub fn window_event(&self) -> u8 {
         self.bytes[12]
@@ -247,6 +242,7 @@ macro_rules! sdl_api {
 sdl_api! {
     required {
         init = b"SDL_Init\0": fn(u32) -> c_int;
+        init_subsystem = b"SDL_InitSubSystem\0": fn(u32) -> c_int;
         quit = b"SDL_Quit\0": fn();
         get_error = b"SDL_GetError\0": fn() -> *const c_char;
         set_hint = b"SDL_SetHint\0": fn(*const c_char, *const c_char) -> c_int;
